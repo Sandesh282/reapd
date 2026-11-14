@@ -1,0 +1,104 @@
+// packages/docker-client/src/client.test.ts
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type Dockerode from 'dockerode';
+import {
+  createPreviewContainer,
+  resolveContainerRuntime,
+} from './client.js';
+
+test('resolveContainerRuntime returns undefined when unset/blank and validates runtime names', () => {
+  assert.equal(resolveContainerRuntime(undefined, {}), undefined);
+  assert.equal(resolveContainerRuntime('', { REAPD_CONTAINER_RUNTIME: '   ' }), undefined);
+  assert.equal(resolveContainerRuntime(undefined, { REAPD_CONTAINER_RUNTIME: 'runsc' }), 'runsc');
+  assert.equal(resolveContainerRuntime('  runsc  ', { REAPD_CONTAINER_RUNTIME: 'runc' }), 'runsc');
+  assert.equal(resolveContainerRuntime('io.containerd.runsc.v1', {}), 'io.containerd.runsc.v1');
+
+  assert.throws(
+    () => resolveContainerRuntime('runsc; rm -rf /', {}),
+    /Invalid container runtime/
+  );
+});
+
+test('createPreviewContainer omits HostConfig.Runtime by default and sets Runtime="runsc" when configured', async () => {
+  const prevEnv = process.env['REAPD_CONTAINER_RUNTIME'];
+  delete process.env['REAPD_CONTAINER_RUNTIME'];
+
+  const capturedCalls: Dockerode.ContainerCreateOptions[] = [];
+  const fakeDocker = {
+    createContainer: async (opts: Dockerode.ContainerCreateOptions) => {
+      capturedCalls.push(opts);
+      return {
+        id: `container-${capturedCalls.length}`,
+        start: async () => {},
+        remove: async () => {},
+      };
+    },
+  } as unknown as Dockerode;
+
+  try {
+    // 1. Default (unset) -> Runtime is omitted so Docker Desktop / macOS uses default runc
+    await createPreviewContainer(fakeDocker, {
+      deploymentId: 'dep-1',
+      imageTag: 'reapd-pr-101:g1-abcdef0',
+      subdomain: 'pr-101',
+    });
+    assert.equal(capturedCalls.length, 1);
+    assert.equal(capturedCalls[0]?.HostConfig?.Runtime, undefined);
+    assert.deepEqual(capturedCalls[0]?.HostConfig?.CapDrop, ['ALL']);
+    assert.equal(capturedCalls[0]?.HostConfig?.NetworkMode, 'reapd-preview-edge');
+
+    // 2. Via REAPD_CONTAINER_RUNTIME=runsc env var
+    process.env['REAPD_CONTAINER_RUNTIME'] = 'runsc';
+    await createPreviewContainer(fakeDocker, {
+      deploymentId: 'dep-2',
+      imageTag: 'reapd-pr-102:g1-abcdef0',
+      subdomain: 'pr-102',
+    });
+    assert.equal(capturedCalls.length, 2);
+    assert.equal(capturedCalls[1]?.HostConfig?.Runtime, 'runsc');
+
+    // 3. Explicit runtime option overrides env var
+    await createPreviewContainer(fakeDocker, {
+      deploymentId: 'dep-3',
+      imageTag: 'reapd-pr-103:g1-abcdef0',
+      subdomain: 'pr-103',
+      runtime: 'runc',
+    });
+    assert.equal(capturedCalls.length, 3);
+    assert.equal(capturedCalls[2]?.HostConfig?.Runtime, 'runc');
+  } finally {
+    if (prevEnv === undefined) {
+      delete process.env['REAPD_CONTAINER_RUNTIME'];
+    } else {
+      process.env['REAPD_CONTAINER_RUNTIME'] = prevEnv;
+    }
+  }
+});
+
+test('createPreviewContainer force-removes container if start() throws (e.g. missing runtime)', async () => {
+  let removedWith: unknown = null;
+  const fakeDocker = {
+    createContainer: async () => ({
+      id: 'failed-start-container',
+      start: async () => {
+        throw new Error('Unknown runtime specified runsc');
+      },
+      remove: async (opts: unknown) => {
+        removedWith = opts;
+      },
+    }),
+  } as unknown as Dockerode;
+
+  await assert.rejects(
+    () =>
+      createPreviewContainer(fakeDocker, {
+        deploymentId: 'dep-fail',
+        imageTag: 'reapd-pr-999:g1-abcdef0',
+        subdomain: 'pr-999',
+        runtime: 'runsc',
+      }),
+    /Unknown runtime specified runsc/
+  );
+  assert.deepEqual(removedWith, { force: true, v: true });
+});

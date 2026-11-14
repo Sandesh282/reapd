@@ -33,6 +33,7 @@ jobs:
       - name: Check required unit & integration test suites exist
         run: |
           REQUIRED_TESTS=(
+            "packages/docker-client/src/client.test.ts"
             "packages/docker-client/src/log-demux.test.ts"
             "packages/db/src/repositories/deployments.test.ts"
             "apps/worker/src/builder/git-clone.test.ts"

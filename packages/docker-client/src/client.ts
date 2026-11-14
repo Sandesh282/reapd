@@ -31,6 +31,33 @@ export interface CreatePreviewContainerOptions {
   appPort?: number;
   /** Environment variables to inject */
   env?: Record<string, string>;
+  /**
+   * Optional OCI runtime override (e.g. `'runsc'` for gVisor in Phase 7).
+   * Defaults to `process.env.REAPD_CONTAINER_RUNTIME` when set, or Docker's
+   * default runtime (`runc`) when unset/empty.
+   */
+  runtime?: string;
+}
+
+const VALID_RUNTIME_PATTERN = /^[a-zA-Z0-9._-]+$/;
+
+/**
+ * Resolves the OCI runtime to pass to `HostConfig.Runtime`.
+ * Returns `undefined` when neither `explicitRuntime` nor `REAPD_CONTAINER_RUNTIME`
+ * is set so local macOS / Docker Desktop development uses the default runtime.
+ */
+export function resolveContainerRuntime(
+  explicitRuntime?: string,
+  env: NodeJS.ProcessEnv = process.env
+): string | undefined {
+  const raw = (explicitRuntime ?? env['REAPD_CONTAINER_RUNTIME'] ?? '').trim();
+  if (!raw) return undefined;
+  if (!VALID_RUNTIME_PATTERN.test(raw)) {
+    throw new Error(
+      `Invalid container runtime "${raw}": must match /^[a-zA-Z0-9._-]+$/ (e.g. "runsc" or "runc")`
+    );
+  }
+  return raw;
 }
 
 export interface ContainerInfo {
@@ -77,6 +104,7 @@ export async function createPreviewContainer(
   const envArray = Object.entries(opts.env ?? {}).map(
     ([k, v]) => `${k}=${v}`
   );
+  const runtime = resolveContainerRuntime(opts.runtime);
 
   const container = await docker.createContainer({
     name: containerName,
@@ -101,9 +129,10 @@ export async function createPreviewContainer(
       MemorySwap: MEMORY_LIMIT,    // swap = memory → zero disk thrashing
       NanoCpus: NANO_CPU_LIMIT,
       PidsLimit: PIDS_LIMIT,
-      // ── Capability hardening ───────────────────────────────────────────
+      // ── Capability & syscall hardening ─────────────────────────────────
       CapDrop: ['ALL'],
       SecurityOpt: ['no-new-privileges:true'],
+      ...(runtime ? { Runtime: runtime } : {}),
       // ── Log driver ────────────────────────────────────────────────────
       LogConfig: {
         Type: 'json-file',
@@ -321,6 +350,11 @@ function probeHttpStatus(
         signal,
         lookup: (hostname, options, cb) => {
           if (hostname === 'localhost' || hostname.endsWith('.localhost')) {
+            const traefikHost = process.env['REAPD_TRAEFIK_HOST']?.trim();
+            if (traefikHost && traefikHost !== '127.0.0.1' && traefikHost !== 'localhost') {
+              dnsLookup(traefikHost, options, cb);
+              return;
+            }
             if (typeof options === 'object' && options !== null && options.all) {
               cb(null, [{ address: '127.0.0.1', family: 4 }]);
             } else {
