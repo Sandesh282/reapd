@@ -328,9 +328,30 @@ export async function listManagedImages(
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /**
+ * Decides where a `localhost` / `*.localhost` health-check hostname should resolve.
+ *
+ * - Returns `{ address: '127.0.0.1' }` by default (host-run worker; Traefik publishes on loopback).
+ * - Returns `{ hostname: <REAPD_TRAEFIK_HOST> }` when the worker runs inside a container, where
+ *   `127.0.0.1:443` is the worker itself and Traefik must be reached by its compose service name.
+ * - Returns `null` for any other hostname so normal DNS resolution applies.
+ */
+export function resolvePreviewIngressTarget(
+  hostname: string,
+  env: NodeJS.ProcessEnv = process.env
+): { address: '127.0.0.1' } | { hostname: string } | null {
+  if (hostname !== 'localhost' && !hostname.endsWith('.localhost')) return null;
+  const traefikHost = env['REAPD_TRAEFIK_HOST']?.trim();
+  if (traefikHost && traefikHost !== '127.0.0.1' && traefikHost !== 'localhost') {
+    return { hostname: traefikHost };
+  }
+  return { address: '127.0.0.1' };
+}
+
+/**
  * Performs an HTTP(S) GET probe with RFC 6761 `*.localhost` → `127.0.0.1` resolution
  * (macOS `getaddrinfo` does not resolve `*.preview.localhost` in Node by default,
  * whereas `curl` and browsers have built-in RFC 6761 special-use domain handling).
+ * When `REAPD_TRAEFIK_HOST` is set, `*.localhost` resolves to that host instead.
  */
 function probeHttpStatus(
   targetUrl: string,
@@ -349,16 +370,16 @@ function probeHttpStatus(
         timeout: timeoutMs,
         signal,
         lookup: (hostname, options, cb) => {
-          if (hostname === 'localhost' || hostname.endsWith('.localhost')) {
-            const traefikHost = process.env['REAPD_TRAEFIK_HOST']?.trim();
-            if (traefikHost && traefikHost !== '127.0.0.1' && traefikHost !== 'localhost') {
-              dnsLookup(traefikHost, options, cb);
-              return;
-            }
+          const target = resolvePreviewIngressTarget(hostname);
+          if (target && 'hostname' in target) {
+            dnsLookup(target.hostname, options, cb);
+            return;
+          }
+          if (target) {
             if (typeof options === 'object' && options !== null && options.all) {
-              cb(null, [{ address: '127.0.0.1', family: 4 }]);
+              cb(null, [{ address: target.address, family: 4 }]);
             } else {
-              cb(null, '127.0.0.1', 4);
+              cb(null, target.address, 4);
             }
             return;
           }

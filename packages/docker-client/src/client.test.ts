@@ -5,7 +5,32 @@ import type Dockerode from 'dockerode';
 import {
   createPreviewContainer,
   resolveContainerRuntime,
+  resolvePreviewIngressTarget,
 } from './client.js';
+
+test('resolvePreviewIngressTarget maps *.localhost to loopback by default and to REAPD_TRAEFIK_HOST in containers', () => {
+  // Default (host-run worker): loopback
+  assert.deepEqual(resolvePreviewIngressTarget('pr-1.preview.localhost', {}), { address: '127.0.0.1' });
+  assert.deepEqual(resolvePreviewIngressTarget('localhost', {}), { address: '127.0.0.1' });
+
+  // Containerized worker: resolve via the Traefik compose service name
+  assert.deepEqual(
+    resolvePreviewIngressTarget('pr-1.preview.localhost', { REAPD_TRAEFIK_HOST: ' traefik ' }),
+    { hostname: 'traefik' }
+  );
+
+  // Loopback-equivalent or blank overrides fall back to 127.0.0.1
+  for (const val of ['127.0.0.1', 'localhost', '', '   ']) {
+    assert.deepEqual(
+      resolvePreviewIngressTarget('pr-1.preview.localhost', { REAPD_TRAEFIK_HOST: val }),
+      { address: '127.0.0.1' }
+    );
+  }
+
+  // Non-localhost hostnames are never rewritten (normal DNS applies)
+  assert.equal(resolvePreviewIngressTarget('github.com', { REAPD_TRAEFIK_HOST: 'traefik' }), null);
+  assert.equal(resolvePreviewIngressTarget('localhost.evil.com', {}), null);
+});
 
 test('resolveContainerRuntime returns undefined when unset/blank and validates runtime names', () => {
   assert.equal(resolveContainerRuntime(undefined, {}), undefined);
@@ -102,3 +127,4 @@ test('createPreviewContainer force-removes container if start() throws (e.g. mis
   );
   assert.deepEqual(removedWith, { force: true, v: true });
 });
+
