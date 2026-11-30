@@ -1,0 +1,277 @@
+#!/usr/bin/env bash
+# infra/scripts/phase7-smoke.sh
+# Phase 7a End-to-End Verification Gate:
+#   1. Validates `infra/docker-compose.prod.yml` (zero host ports on postgres/redis/socket-proxy)
+#   2. Builds production `apps/api/Dockerfile` and `apps/worker/Dockerfile` images and verifies
+#      non-root user (`uid=1000(node)`) + `git` + `docker buildx` inside the worker image
+#   3. Provisions gVisor (`runsc`) on Linux and creates hardened preview containers (`pr-701`, `pr-702`)
+#      via `@reapd/docker-client` with `REAPD_CONTAINER_RUNTIME=runsc`
+#   4. Applies `infra/scripts/apply-network-isolation.sh` (`DOCKER-USER` + `INPUT` chains) and verifies:
+#      - Traefik -> preview container HTTPS routing succeeds (HTTP 200)
+#      - Preview -> sibling preview container lateral traffic is BLOCKED
+#      - Preview -> control-plane (`postgres:5432`, `socket-proxy:2375`) is BLOCKED
+#      - Preview -> host gateway ports (`:5432`, `:6379`, `:2375`) are BLOCKED
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT"
+
+if [[ -f "$ROOT/.env" ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source "$ROOT/.env"
+  set +a
+fi
+
+CA_CERT="$ROOT/infra/traefik/certs/rootCA.pem"
+if [[ ! -f "$CA_CERT" ]] && command -v mkcert >/dev/null 2>&1; then
+  CA_CERT="$(mkcert -CAROOT)/rootCA.pem"
+fi
+export NODE_EXTRA_CA_CERTS="$CA_CERT"
+
+PR1_SUBDOMAIN="pr-701"
+PR2_SUBDOMAIN="pr-702"
+PR1_CONTAINER="reapd-$PR1_SUBDOMAIN"
+PR2_CONTAINER="reapd-$PR2_SUBDOMAIN"
+IMAGE_TAG="reapd-pr-701:g1-phase7a"
+API_PROD_IMAGE="reapd-api:phase7-smoke"
+WORKER_PROD_IMAGE="reapd-worker:phase7-smoke"
+TMP_APP_DIR=""
+
+cleanup() {
+  echo "🧹 Cleaning up Phase 7 smoke resources..."
+  bash "$ROOT/infra/scripts/apply-network-isolation.sh" --remove >/dev/null 2>&1 || true
+  docker rm -f -v "$PR1_CONTAINER" "$PR2_CONTAINER" >/dev/null 2>&1 || true
+  docker rmi -f "$IMAGE_TAG" "$API_PROD_IMAGE" "$WORKER_PROD_IMAGE" >/dev/null 2>&1 || true
+  if [[ -n "$TMP_APP_DIR" && -d "$TMP_APP_DIR" ]]; then
+    rm -rf "$TMP_APP_DIR"
+  fi
+}
+trap cleanup EXIT
+
+# ── 1. Validate production compose config (zero host ports on internal infra) ─
+echo "🔍 Validating infra/docker-compose.prod.yml security posture..."
+PROD_CFG="$(docker compose --env-file .env.example -f infra/docker-compose.prod.yml config --format json)"
+node - "$PROD_CFG" <<'NODE_EOF'
+const assert = require('node:assert/strict');
+const cfg = JSON.parse(process.argv[2]);
+
+for (const internalSvc of ['postgres', 'redis', 'socket-proxy']) {
+  const svc = cfg.services?.[internalSvc];
+  assert.ok(svc, `Expected service ${internalSvc} in docker-compose.prod.yml`);
+  const ports = svc.ports ?? [];
+  assert.equal(
+    ports.length,
+    0,
+    `Expected ${internalSvc} to publish 0 host ports in docker-compose.prod.yml, found ${JSON.stringify(ports)}`
+  );
+}
+console.log('✅ docker-compose.prod.yml exposes zero host ports on postgres, redis, and socket-proxy');
+NODE_EOF
+
+# ── 2. Build production Dockerfiles & verify non-root runtime ────────────────
+echo "🐳 Building production API & Worker images (apps/api/Dockerfile, apps/worker/Dockerfile)..."
+docker build -q -f apps/api/Dockerfile -t "$API_PROD_IMAGE" . >/dev/null
+docker build -q -f apps/worker/Dockerfile -t "$WORKER_PROD_IMAGE" . >/dev/null
+
+API_UID="$(docker run --rm --entrypoint id "$API_PROD_IMAGE" -u)"
+WORKER_UID="$(docker run --rm --entrypoint id "$WORKER_PROD_IMAGE" -u)"
+if [[ "$API_UID" == "0" || "$WORKER_UID" == "0" ]]; then
+  echo "❌ FAIL: production images must run as non-root user (got api=$API_UID, worker=$WORKER_UID)"
+  exit 1
+fi
+docker run --rm --entrypoint sh "$WORKER_PROD_IMAGE" -c "git --version >/dev/null && docker --version >/dev/null && docker buildx version >/dev/null"
+# The CMD is `node --import tsx ...`; prove tsx resolves inside both images (it's a devDependency,
+# so an `npm ci` that omits dev deps under NODE_ENV=production would crash the container on start).
+for img in "$API_PROD_IMAGE" "$WORKER_PROD_IMAGE"; do
+  if ! docker run --rm --entrypoint node "$img" --import tsx --eval "process.exit(0)"; then
+    echo "❌ FAIL: 'node --import tsx' cannot resolve tsx inside $img"
+    exit 1
+  fi
+done
+echo "✅ Production images built and verified (non-root uid=$WORKER_UID, tsx resolvable, git + docker buildx present)"
+
+# ── 3. Install & register gVisor (`runsc`) on Linux if not already registered ─
+RUNTIME_TO_USE=""
+if [[ "$(uname -s)" == "Linux" ]]; then
+  if ! docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q '"runsc"'; then
+    echo "🛡️  Installing gVisor (runsc) on Linux host..."
+    ARCH="$(uname -m)"
+    URL="https://storage.googleapis.com/gvisor/releases/release/latest/${ARCH}"
+    TMP_GVISOR="$(mktemp -d)"
+    curl -fsSL "${URL}/runsc" -o "${TMP_GVISOR}/runsc"
+    curl -fsSL "${URL}/runsc.sha512" -o "${TMP_GVISOR}/runsc.sha512"
+    (cd "$TMP_GVISOR" && sha512sum -c runsc.sha512)
+    chmod a+rx "${TMP_GVISOR}/runsc"
+    sudo mv "${TMP_GVISOR}/runsc" /usr/local/bin/runsc
+    rm -rf "$TMP_GVISOR"
+
+    DAEMON_JSON="/etc/docker/daemon.json"
+    if [[ -f "$DAEMON_JSON" ]]; then
+      EXISTING="$(cat "$DAEMON_JSON")"
+    else
+      EXISTING="{}"
+    fi
+    UPDATED="$(jq '.runtimes = (.runtimes // {}) + {"runsc": {"path": "/usr/local/bin/runsc", "runtimeArgs": ["--platform=systrap"]}}' <<<"$EXISTING")"
+    echo "$UPDATED" | sudo tee "$DAEMON_JSON" >/dev/null
+
+    if sudo systemctl reload docker 2>/dev/null; then
+      true
+    elif pidof dockerd >/dev/null 2>&1; then
+      sudo kill -SIGHUP "$(pidof dockerd)"
+    fi
+
+    for _ in {1..20}; do
+      if docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q '"runsc"'; then
+        break
+      fi
+      sleep 0.5
+    done
+  fi
+
+  if ! docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q '"runsc"'; then
+    echo "❌ FAIL: runsc runtime is not registered in docker info on Linux"
+    docker info || true
+    exit 1
+  fi
+  RUNTIME_TO_USE="runsc"
+  echo "✅ gVisor (runsc) runtime registered with Docker Engine"
+else
+  echo "ℹ️  Non-Linux host ($(uname -s)): using default runtime (gVisor runsc requires Linux kernel)"
+fi
+
+# ── 4. Build fixture preview image & launch 2 preview containers ──────────────
+TMP_APP_DIR="$(mktemp -d /tmp/reapd-phase7-app-XXXXXX)"
+cat >"$TMP_APP_DIR/server.js" <<'EOF'
+const http = require('node:http');
+const label = process.env.PREVIEW_LABEL || 'reapd-phase7-ok';
+const server = http.createServer((req, res) => {
+  if (req.url === '/health') {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('ok');
+    return;
+  }
+  res.writeHead(200, { 'Content-Type': 'text/plain' });
+  res.end(label);
+});
+server.listen(3000, '0.0.0.0');
+EOF
+
+cat >"$TMP_APP_DIR/Dockerfile" <<'EOF'
+FROM node:22-alpine
+WORKDIR /app
+COPY server.js ./
+EXPOSE 3000
+CMD ["node", "server.js"]
+EOF
+
+docker build -q -t "$IMAGE_TAG" "$TMP_APP_DIR" >/dev/null
+
+docker rm -f -v "$PR1_CONTAINER" "$PR2_CONTAINER" >/dev/null 2>&1 || true
+
+echo "🚀 Creating hardened preview containers ($PR1_CONTAINER, $PR2_CONTAINER)..."
+REAPD_CONTAINER_RUNTIME="$RUNTIME_TO_USE" node --import tsx - "$IMAGE_TAG" "$PR1_SUBDOMAIN" "$PR2_SUBDOMAIN" <<'NODE_EOF'
+const {
+  createDockerClient,
+  createPreviewContainer,
+  pollUntilHealthy,
+} = require('./packages/docker-client/src/index.ts');
+
+const [imageTag, sub1, sub2] = process.argv.slice(2);
+const docker = createDockerClient();
+
+(async () => {
+  await createPreviewContainer(docker, {
+    deploymentId: '00000000-0000-0000-0000-000000000701',
+    imageTag,
+    subdomain: sub1,
+    env: { PREVIEW_LABEL: 'reapd-phase7-pr701' },
+  });
+  await createPreviewContainer(docker, {
+    deploymentId: '00000000-0000-0000-0000-000000000702',
+    imageTag,
+    subdomain: sub2,
+    env: { PREVIEW_LABEL: 'reapd-phase7-pr702' },
+  });
+
+  const ac = new AbortController();
+  await pollUntilHealthy(`https://${sub1}.preview.localhost/health`, ac.signal, { maxWaitMs: 30_000 });
+  await pollUntilHealthy(`https://${sub2}.preview.localhost/health`, ac.signal, { maxWaitMs: 30_000 });
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+NODE_EOF
+
+if [[ "$RUNTIME_TO_USE" == "runsc" ]]; then
+  ACTUAL_RUNTIME="$(docker inspect "$PR1_CONTAINER" --format '{{.HostConfig.Runtime}}')"
+  if [[ "$ACTUAL_RUNTIME" != "runsc" ]]; then
+    echo "❌ FAIL: expected $PR1_CONTAINER HostConfig.Runtime='runsc', got '$ACTUAL_RUNTIME'"
+    exit 1
+  fi
+  # gVisor's emulated kernel prints a "gVisor" boot banner in dmesg and reports a fixed
+  # synthetic kernel version (4.4.0) in /proc/version; either proves we're not on the host kernel.
+  DMESG_OUT="$(docker exec "$PR1_CONTAINER" dmesg 2>&1 || true)"
+  PROC_VERSION="$(docker exec "$PR1_CONTAINER" cat /proc/version 2>&1 || true)"
+  HOST_KERNEL="$(uname -r)"
+  if [[ "$DMESG_OUT" != *"gVisor"* && "$PROC_VERSION" == *"$HOST_KERNEL"* ]]; then
+    echo "❌ FAIL: $PR1_CONTAINER appears to share the host kernel ($HOST_KERNEL)"
+    echo "   dmesg: $DMESG_OUT"
+    echo "   /proc/version: $PROC_VERSION"
+    exit 1
+  fi
+  echo "✅ Verified $PR1_CONTAINER is sandboxed under gVisor (runsc)"
+fi
+
+# ── 5. Apply DOCKER-USER + INPUT network isolation & verify enforcement ───────
+echo "🔒 Applying network isolation and testing reachability boundaries..."
+bash "$ROOT/infra/scripts/apply-network-isolation.sh" --apply
+
+# 5a. Traefik -> Preview MUST still succeed
+BODY1="$(curl -fsSL --cacert "$CA_CERT" --resolve "$PR1_SUBDOMAIN.preview.localhost:443:127.0.0.1" "https://$PR1_SUBDOMAIN.preview.localhost/")"
+if [[ "$BODY1" != "reapd-phase7-pr701" ]]; then
+  echo "❌ FAIL: expected 'reapd-phase7-pr701' through Traefik after network isolation, got '$BODY1'"
+  exit 1
+fi
+echo "✅ Traefik -> preview ingress allowed ($BODY1)"
+
+if [[ "$(uname -s)" == "Linux" ]]; then
+  PR2_IP="$(docker inspect "$PR2_CONTAINER" --format '{{with index .NetworkSettings.Networks "reapd-preview-edge"}}{{.IPAddress}}{{end}}')"
+  EDGE_GW_IP="$(docker network inspect reapd-preview-edge --format '{{(index .IPAM.Config 0).Gateway}}')"
+  PG_CTRL_IP="$(docker inspect reapd-postgres --format '{{with index .NetworkSettings.Networks "reapd-control-internal"}}{{.IPAddress}}{{end}}')"
+  SP_CTRL_IP="$(docker inspect reapd-socket-proxy --format '{{with index .NetworkSettings.Networks "reapd-control-internal"}}{{.IPAddress}}{{end}}')"
+
+  # Helper that runs an outbound TCP probe from inside PR1_CONTAINER and expects it to fail/timeout
+  assert_blocked_from_preview() {
+    local label="$1"
+    local host="$2"
+    local port="$3"
+    if docker exec "$PR1_CONTAINER" node -e "
+      const net = require('node:net');
+      const sock = net.connect({ host: '$host', port: $port, timeout: 1500 });
+      sock.on('connect', () => { sock.destroy(); process.exit(0); });
+      sock.on('timeout', () => { sock.destroy(); process.exit(1); });
+      sock.on('error', () => { process.exit(1); });
+    " >/dev/null 2>&1; then
+      echo "❌ FAIL: preview container $PR1_CONTAINER was able to reach $label ($host:$port) — isolation breach!"
+      exit 1
+    fi
+    echo "   🛡️  Blocked $PR1_CONTAINER -> $label ($host:$port)"
+  }
+
+  # 5b. Preview <-> Preview lateral movement MUST be blocked
+  assert_blocked_from_preview "sibling preview container ($PR2_CONTAINER)" "$PR2_IP" 3000
+
+  # 5c. Preview -> Control-internal services MUST be blocked
+  assert_blocked_from_preview "control-plane postgres" "$PG_CTRL_IP" 5432
+  assert_blocked_from_preview "control-plane socket-proxy" "$SP_CTRL_IP" 2375
+
+  # 5d. Preview -> Host gateway services MUST be blocked
+  assert_blocked_from_preview "host gateway postgres (:5432)" "$EDGE_GW_IP" 5432
+  assert_blocked_from_preview "host gateway redis (:6379)" "$EDGE_GW_IP" 6379
+  assert_blocked_from_preview "host gateway socket-proxy (:2375)" "$EDGE_GW_IP" 2375
+fi
+
+echo "✅ PASS: Phase 7a verification gate complete (prod Dockerfiles + compose + gVisor runsc + DOCKER-USER network isolation)"
+
