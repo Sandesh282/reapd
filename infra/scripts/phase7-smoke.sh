@@ -100,11 +100,13 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     ARCH="$(uname -m)"
     URL="https://storage.googleapis.com/gvisor/releases/release/latest/${ARCH}"
     TMP_GVISOR="$(mktemp -d)"
-    curl -fsSL "${URL}/runsc" -o "${TMP_GVISOR}/runsc"
-    curl -fsSL "${URL}/runsc.sha512" -o "${TMP_GVISOR}/runsc.sha512"
-    (cd "$TMP_GVISOR" && sha512sum -c runsc.sha512)
-    chmod a+rx "${TMP_GVISOR}/runsc"
-    sudo mv "${TMP_GVISOR}/runsc" /usr/local/bin/runsc
+    # gVisor no longer publishes a bare `runsc` binary (that URL 404s). Releases ship as a tarball
+    # containing `runsc`, `containerd-shim-runsc-v1`, and the `gvisor-bin/` sidecar dir that
+    # `runsc` expects next to itself at runtime.
+    curl -fsSL "${URL}/gvisor.tar.zstd" -o "${TMP_GVISOR}/gvisor.tar.zstd"
+    curl -fsSL "${URL}/gvisor.tar.zstd.sha512" -o "${TMP_GVISOR}/gvisor.tar.zstd.sha512"
+    (cd "$TMP_GVISOR" && sha512sum -c gvisor.tar.zstd.sha512)
+    sudo tar --zstd -xf "${TMP_GVISOR}/gvisor.tar.zstd" -C /usr/local/bin
     rm -rf "$TMP_GVISOR"
 
     DAEMON_JSON="/etc/docker/daemon.json"
