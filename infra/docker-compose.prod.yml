@@ -1,0 +1,247 @@
+# infra/docker-compose.prod.yml
+# Phase 7 production-hardened Docker Compose stack.
+#
+# Key differences from infra/docker-compose.yml (local dev):
+#   1. Internal infrastructure (`postgres`, `redis`, `socket-proxy`) publishes ZERO host ports;
+#      they are reachable only over `reapd-control-internal`.
+#   2. Control-plane & execution-plane apps (`api`, `worker`, `reconciler`, `web`) run as
+#      non-root containers on `reapd-control-internal`.
+#   3. Worker and standalone reconciler run as separate services (`REAPD_ROLE=worker` and
+#      `REAPD_ROLE=reconciler`) so a SIGKILL/OOM in a build worker never takes down the reconciler.
+#   4. Preview containers default to `REAPD_CONTAINER_RUNTIME=${REAPD_CONTAINER_RUNTIME:-runsc}` (gVisor).
+
+services:
+
+  # ── Traefik v3 (Public Edge Ingress) ─────────────────────────────────────────
+  traefik:
+    image: traefik:v3.6
+    container_name: reapd-traefik
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:80:80"
+      - "127.0.0.1:443:443"
+    volumes:
+      - ./traefik/traefik.yml:/etc/traefik/traefik.yml:ro
+      - ./traefik/dynamic:/etc/traefik/dynamic:ro
+      - ./traefik/certs:/etc/traefik/certs:ro
+    networks:
+      - control-internal
+      - preview-edge
+    depends_on:
+      - socket-proxy
+
+  # ── Docker Socket Proxy (Internal Only — Zero Host Ports) ────────────────────
+  socket-proxy:
+    image: tecnativa/docker-socket-proxy:0.3.0
+    container_name: reapd-socket-proxy
+    restart: unless-stopped
+    environment:
+      POST: 1
+      CONTAINERS: 1
+      IMAGES: 1
+      NETWORKS: 1
+      BUILD: 1
+      EVENTS: 1
+      SESSION: 1
+      GRPC: 1
+      PRIVILEGED: 0
+      HOST: 0
+      EXEC: 0
+      VOLUMES: 0
+      SWARM: 0
+      INFO: 1
+      PING: 1
+      VERSION: 1
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - control-internal
+
+  # ── PostgreSQL 17 (Internal Only — Zero Host Ports) ──────────────────────────
+  postgres:
+    image: postgres:17-alpine
+    container_name: reapd-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: reapd
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run `npm run env:init` to generate .env}
+      POSTGRES_DB: reapd
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - control-internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U reapd -d reapd"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # ── Redis 7 (Internal Only — Zero Host Ports) ────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: reapd-redis
+    restart: unless-stopped
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?run `npm run env:init` to generate .env}
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction", "--save", "", "--requirepass", "${REDIS_PASSWORD}"]
+    networks:
+      - control-internal
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ── Fastify 5 API (`@reapd/api`) ─────────────────────────────────────────────
+  api:
+    build:
+      context: ..
+      dockerfile: apps/api/Dockerfile
+    image: reapd-api:latest
+    container_name: reapd-api
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      REAPD_API_HOST: 0.0.0.0
+      PORT: 3001
+      DATABASE_URL: postgresql://reapd:${POSTGRES_PASSWORD}@postgres:5432/reapd
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+      GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+      GITHUB_PRIVATE_KEY: ${GITHUB_PRIVATE_KEY:-}
+      # Comma-separated CORS allowlist for the dashboard origin(s)
+      REAPD_DASHBOARD_ORIGIN: ${REAPD_DASHBOARD_ORIGIN:-http://localhost:3000,http://127.0.0.1:3000}
+    ports:
+      - "127.0.0.1:3001:3001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - control-internal
+
+  # ── BullMQ Build Worker (`REAPD_ROLE=worker`) ────────────────────────────────
+  worker:
+    build:
+      context: ..
+      dockerfile: apps/worker/Dockerfile
+    image: reapd-worker:latest
+    container_name: reapd-worker
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      REAPD_ROLE: worker
+      REAPD_WORKER_METRICS_HOST: 0.0.0.0
+      REAPD_WORKER_METRICS_PORT: 9091
+      DATABASE_URL: postgresql://reapd:${POSTGRES_PASSWORD}@postgres:5432/reapd
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+      DOCKER_PROXY_HOST: socket-proxy
+      DOCKER_PROXY_PORT: 2375
+      REAPD_TRAEFIK_HOST: traefik
+      REAPD_CONTAINER_RUNTIME: ${REAPD_CONTAINER_RUNTIME:-runsc}
+      GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+      GITHUB_PRIVATE_KEY: ${GITHUB_PRIVATE_KEY:-}
+      REAPD_DASHBOARD_PUBLIC_URL: ${REAPD_DASHBOARD_PUBLIC_URL:-http://localhost:3000}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      socket-proxy:
+        condition: service_started
+    networks:
+      - control-internal
+
+  # ── Standalone Desired-State Reconciler (`REAPD_ROLE=reconciler`) ────────────
+  reconciler:
+    build:
+      context: ..
+      dockerfile: apps/worker/Dockerfile
+    image: reapd-worker:latest
+    container_name: reapd-reconciler
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      REAPD_ROLE: reconciler
+      REAPD_RECONCILER_METRICS_HOST: 0.0.0.0
+      REAPD_RECONCILER_METRICS_PORT: 9092
+      DATABASE_URL: postgresql://reapd:${POSTGRES_PASSWORD}@postgres:5432/reapd
+      DOCKER_PROXY_HOST: socket-proxy
+      DOCKER_PROXY_PORT: 2375
+    depends_on:
+      postgres:
+        condition: service_healthy
+      socket-proxy:
+        condition: service_started
+    networks:
+      - control-internal
+
+  # ── Next.js 15 Dashboard (`@reapd/web`) ──────────────────────────────────────
+  web:
+    build:
+      context: ..
+      dockerfile: apps/web/Dockerfile
+      args:
+        # Inlined into the browser bundle at build time; changing it requires a rebuild.
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://127.0.0.1:3001}
+    image: reapd-web:latest
+    container_name: reapd-web
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - api
+    networks:
+      - control-internal
+
+  # ── Prometheus ──────────────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: reapd-prometheus
+    restart: unless-stopped
+    volumes:
+      # Prod config scrapes the api/worker/reconciler containers by service name on
+      # control-internal (the dev config targets host.docker.internal instead).
+      - ./observability/prometheus.prod.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+    networks:
+      - control-internal
+
+  # ── Grafana ─────────────────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: reapd-grafana
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:3030:3000"
+    depends_on:
+      - prometheus
+    networks:
+      - control-internal
+
+volumes:
+  postgres_data:
+    driver: local
+
+networks:
+  control-internal:
+    name: reapd-control-internal
+    driver: bridge
+
+  preview-edge:
+    name: reapd-preview-edge
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: br-reapd-edge
+
