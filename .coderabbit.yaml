@@ -1,0 +1,110 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+language: "en-US"
+early_access: false
+
+reviews:
+  profile: "assertive"
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  collapse_walkthrough: true
+  sequence_diagrams: true
+
+  auto_review:
+    enabled: false
+    auto_incremental_review: true
+    drafts: false
+    ignore_title_keywords:
+      - "WIP"
+      - "DO NOT MERGE"
+    base_branches:
+      - "main"
+      - "release-.*"
+
+  path_filters:
+    - "!**/.next/**"
+    - "!**/dist/**"
+    - "!**/coverage/**"
+    - "!**/node_modules/**"
+    - "!**/.turbo/**"
+    - "!package-lock.json"
+    - "!**/*.d.ts"
+    - "!**.map"
+    - "!**/*.pem"
+    - "!**/*.key"
+
+  path_instructions:
+    - path: "packages/types/**"
+      instructions: |
+        Pure domain layer (@reapd/types). Must have zero I/O dependencies (`package.json` dependencies may only contain `zod`).
+        Keep `VALID_TRANSITIONS` and `TERMINAL_STATUSES` in `src/domain/state-machine.ts` as the single source of truth, and ensure `parseBuildLogEndMarker` continues requiring `entry.source === 'system'` so repo output cannot spoof stream completion.
+
+    - path: "packages/db/**"
+      instructions: |
+        Data access layer (@reapd/db).
+        - Preserve deadlock-free lock ordering: transactions locking both tables MUST lock `pull_requests ... FOR UPDATE` before `deployments ... FOR UPDATE` (reconciler batch queries lock only `deployments` with `ORDER BY id FOR UPDATE SKIP LOCKED`).
+        - Keep `src/schema.ts` and `src/migrations/0001_initial_schema.sql` strictly in sync (enforced in CI).
+        - Trim `CHAR(40)` `commit_sha` values when reading raw SQL rows, and preserve `latest_generation` fencing in `transitionDeploymentStatus` and `setPullRequestStickyCommentId`.
+
+    - path: "packages/docker-client/**"
+      instructions: |
+        Hardened Dockerode wrapper (@reapd/docker-client) — all container/image lifecycle calls belong here.
+        - Preview containers must enforce `Memory = MemorySwap = 512MB`, `NanoCpus = 0.5`, `PidsLimit = 100`, `CapDrop: ['ALL']`, `no-new-privileges:true`, `compress: 'false'` on `max-file: '1'` logs, and attach exclusively to `reapd-preview-edge` (never default bridge or `reapd-control-internal`).
+        - Validate any container runtime (`REAPD_CONTAINER_RUNTIME`) against strict allowlist patterns so untrusted input cannot manipulate `HostConfig.Runtime`, and omit `Runtime` when unset.
+        - Force-remove partially created containers if `container.start()` throws.
+
+    - path: "apps/api/**"
+      instructions: |
+        Route layer (@reapd/api).
+        - Never import `drizzle-orm` or `dockerode` directly — delegate all SQL to `@reapd/db`.
+        - Verify `X-Hub-Signature-256` HMAC with `timingSafeEqual` over the raw `Buffer` BEFORE `JSON.parse`, and reject fork PRs before queueing builds.
+        - Keep Prometheus labels bounded against untrusted webhook payloads and preserve proxy-header rejection on `/metrics`.
+        - Ensure SSE log routes (`/api/deployments/:id/logs`) clean up Redis connections/listeners on client disconnect and handle dead-worker DB fallbacks cleanly.
+
+    - path: "apps/worker/**"
+      instructions: |
+        Execution plane (@reapd/worker).
+        - Propagate `AbortSignal` / `AbortError`: `signal.reason === 'worker_shutdown'` transitions builds to `FAILED`, while `cancel:deploy:<id>` superseding transitions builds to `SUPERSEDED`.
+        - Reconciler TOCTOU rule: `runReconcileSweep` MUST snapshot Docker containers/images BEFORE querying `getActiveDeploymentIds(db)`, and must skip `cli-*` deployment IDs.
+        - Always run `redactSecrets()` BEFORE truncating log lines, smoke errors, or PR comments so tokens split across cut boundaries never leak prefixes.
+        - Git/process safety: pass tokens via `GIT_CONFIG_*` scoped strictly to `https://github.com/`, pass `--` before refs/SHAs, validate `subpath` via `realpath` containment, and wait for child `'close'` after `SIGTERM` before removing temp dirs.
+        - Playwright SSRF (`smoke-runner.ts`): carefully review any changes to `isAllowedSmokeRequestUrl`, IPv4/IPv6 private-range checks (including hex IPv4-mapped IPv6), DNS rebinding exposure, or browser isolation boundaries.
+
+    - path: "apps/web/**"
+      instructions: |
+        Next.js 15 dashboard (@reapd/web).
+        - `NEXT_PUBLIC_API_URL` must use literal `process.env.NEXT_PUBLIC_API_URL` access and is inlined at build time (not runtime).
+        - Load `@xterm/xterm` strictly on the client (`next/dynamic` with `ssr: false`), close `EventSource` inside the `event: end` listener to prevent infinite reconnect loops, and never color `stderr` lines red (BuildKit writes normal progress to `stderr`).
+
+    - path: "infra/**"
+      instructions: |
+        Container security, networking, and verification gates — highest-priority review area.
+        - Preserve `socket-proxy` ACLs (`PRIVILEGED: 0`, `HOST: 0`, `EXEC: 0`, `VOLUMES: 0`, `SWARM: 0`); never mount `/var/run/docker.sock` into app containers.
+        - Every published port in `docker-compose*.yml` must bind `127.0.0.1`, and internal services (`postgres`, `redis`, `socket-proxy`) in production Compose must publish zero host ports.
+        - Firewall/isolation scripts (`DOCKER-USER` / `INPUT` chains): verify preview containers cannot reach sibling previews, host services, `reapd-control-internal`, RFC1918/CGNAT ranges, or `169.254.169.254`, while preserving `RELATED,ESTABLISHED` and Traefik ingress, and remaining idempotent across re-runs/restarts.
+        - Production Dockerfiles must run as non-root (`USER node`) and keep runtime tools (`tsx`, `git`, `docker buildx`) working under `NODE_ENV=production`.
+        - Scripts in `infra/scripts/*.sh` must use `set -euo pipefail`, pass `shellcheck` (avoid non-portable `sed -i`), clean up via `trap cleanup EXIT`, and avoid false-positive assertions that swallow `docker exec` errors.
+
+    - path: ".github/workflows/**"
+      instructions: |
+        Keep `permissions: read-all` (least privilege), never interpolate untrusted PR titles/bodies/branches directly into `run:` shell scripts, and ensure any new `infra/scripts/*-smoke.sh` (and Linux `/etc/hosts` subdomains) or required `.test.ts` suites stay registered.
+
+    - path: "**/*.test.ts"
+      instructions: |
+        Disallow `.only()`, `@ts-ignore`, and `@ts-nocheck`. Restore any mutated `process.env` keys in `finally` blocks, and mock noisy emoji `console.log`/`console.warn` calls if they risk Node 22 `--test` IPC serialization errors.
+
+  tools:
+    shellcheck:
+      enabled: true
+    actionlint:
+      enabled: true
+    hadolint:
+      enabled: true
+    eslint:
+      enabled: true
+    gitleaks:
+      enabled: true
+
+chat:
+  auto_reply: true
