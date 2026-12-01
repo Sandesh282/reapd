@@ -1,0 +1,94 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+language: "en-US"
+early_access: false
+
+reviews:
+  profile: "assertive"
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  collapse_walkthrough: false
+  sequence_diagrams: true
+
+  auto_review:
+    enabled: true
+    drafts: false
+    ignore_title_keywords:
+      - "WIP"
+      - "DO NOT MERGE"
+    base_branches:
+      - "main"
+      - "release-.*"
+
+  path_filters:
+    - "!**/.next/**"
+    - "!**/dist/**"
+    - "!**/coverage/**"
+    - "!**/node_modules/**"
+    - "!package-lock.json"
+    - "!**/*.pem"
+    - "!**/*.key"
+
+  path_instructions:
+    - path: "packages/types/**"
+      instructions: |
+        Pure domain layer (@reapd/types). Must have zero I/O dependencies (only `zod` is allowed).
+        Keep `VALID_TRANSITIONS` and `TERMINAL_STATUSES` in `src/domain/state-machine.ts` as the single source of truth for deployment lifecycle transitions.
+
+    - path: "packages/db/**"
+      instructions: |
+        Data access layer (@reapd/db). All state transitions must go through `transitionDeploymentStatus`
+        and preserve lock ordering (`pull_requests` before `deployments`) to prevent 40P01 deadlocks.
+        Any table or column change in `src/schema.ts` must stay in sync with `src/migrations/0001_initial_schema.sql`.
+
+    - path: "packages/docker-client/**"
+      instructions: |
+        All `dockerode` container/image lifecycle operations belong here. Preview containers must always enforce
+        `CapDrop: ['ALL']`, `no-new-privileges:true`, resource/PID limits, and attach only to `reapd-preview-edge`
+        (never default bridge or `reapd-control-internal`). Clean up partially created containers if `start()` fails.
+
+    - path: "apps/api/**"
+      instructions: |
+        Route layer (@reapd/api). Never import `drizzle-orm` or `dockerode` directly — delegate to `@reapd/db`.
+        Webhook routes must verify `X-Hub-Signature-256` HMAC over the raw Buffer before `JSON.parse`.
+        Ensure SSE endpoints (`/api/deployments/:id/logs`) clean up Redis clients/listeners on disconnect and never leak secrets.
+
+    - path: "apps/worker/**"
+      instructions: |
+        Execution plane (@reapd/worker). Propagate `AbortSignal` / `AbortError` cleanly so superseded builds
+        transition to `SUPERSEDED` while worker shutdown aborts transition to `FAILED`.
+        Always redact secrets (`redactSecrets`) BEFORE truncating log lines, failure reasons, or PR comments.
+        Pass `--` before untrusted git refs/SHAs and quote paths to prevent argument/shell injection.
+
+    - path: "apps/web/**"
+      instructions: |
+        Next.js dashboard (@reapd/web). Remember `NEXT_PUBLIC_*` env vars are inlined at build time, not runtime.
+        Browser-only libraries like `@xterm/xterm` must remain client-only (`next/dynamic` with `ssr: false`).
+
+    - path: "infra/**"
+      instructions: |
+        Infrastructure, Dockerfiles, and verification scripts.
+        - In `docker-compose.yml` and `docker-compose.prod.yml`, preserve `socket-proxy` ACLs (`PRIVILEGED: 0`, `HOST: 0`, `EXEC: 0`).
+        - All published host ports must bind strictly to `127.0.0.1`, and `postgres`/`redis`/`socket-proxy` in `docker-compose.prod.yml` must publish zero host ports.
+        - Dockerfiles must run as non-root (`USER node`) and keep required runtime tools/dependencies working under `NODE_ENV=production`.
+        - Scripts under `infra/scripts/*.sh` must use `set -euo pipefail`, pass `shellcheck`, and clean up temporary containers/images/rules via `trap cleanup EXIT`.
+
+    - path: "**/*.test.ts"
+      instructions: |
+        No `.only()` calls. Avoid `@ts-ignore` and `@ts-nocheck`. Ensure tests restore any mutated `process.env` keys in `finally` blocks.
+
+  tools:
+    shellcheck:
+      enabled: true
+    actionlint:
+      enabled: true
+    hadolint:
+      enabled: true
+    eslint:
+      enabled: true
+    gitleaks:
+      enabled: true
+
+chat:
+  auto_reply: true
