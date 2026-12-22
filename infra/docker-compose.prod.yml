@@ -9,6 +9,14 @@
 #   3. Worker and standalone reconciler run as separate services (`REAPD_ROLE=worker` and
 #      `REAPD_ROLE=reconciler`) so a SIGKILL/OOM in a build worker never takes down the reconciler.
 #   4. Preview containers default to `REAPD_CONTAINER_RUNTIME=${REAPD_CONTAINER_RUNTIME:-runsc}` (gVisor).
+#   5. Traefik mounts `infra/traefik/traefik.prod.yml` (insecure API/dashboard disabled) and uses a
+#      pinned static IP on `reapd-preview-edge` so firewall rules stay valid across container restarts.
+#
+# IMPORTANT — REQUIRED HOST FIREWALL PROVISIONING (Linux):
+#   Docker Compose cannot apply or persist host `iptables` rules. Do NOT start the production stack
+#   with raw `docker compose up` alone — use `bash infra/scripts/prod-up.sh`, which applies and
+#   verifies `infra/scripts/apply-network-isolation.sh` before starting `api` or `worker`.
+#   For reboot persistence, install `infra/systemd/reapd-network-isolation.service` (see infra/README.md).
 
 services:
 
@@ -21,12 +29,13 @@ services:
       - "127.0.0.1:80:80"
       - "127.0.0.1:443:443"
     volumes:
-      - ./traefik/traefik.yml:/etc/traefik/traefik.yml:ro
+      - ./traefik/traefik.prod.yml:/etc/traefik/traefik.yml:ro
       - ./traefik/dynamic:/etc/traefik/dynamic:ro
       - ./traefik/certs:/etc/traefik/certs:ro
     networks:
-      - control-internal
-      - preview-edge
+      control-internal: {}
+      preview-edge:
+        ipv4_address: ${REAPD_TRAEFIK_EDGE_IP:-172.30.0.2}
     depends_on:
       - socket-proxy
 
@@ -244,4 +253,7 @@ networks:
     driver: bridge
     driver_opts:
       com.docker.network.bridge.name: br-reapd-edge
+    ipam:
+      config:
+        - subnet: ${REAPD_PREVIEW_EDGE_SUBNET:-172.30.0.0/24}
 

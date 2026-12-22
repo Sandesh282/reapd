@@ -145,6 +145,12 @@ jobs:
           prod_cfg="$(docker compose --env-file .env.example -f infra/docker-compose.prod.yml config --format json)"
           jq -e '([.services.postgres.ports[]?, .services.redis.ports[]?, .services["socket-proxy"].ports[]?] | length) == 0' <<<"$prod_cfg" \
             || { echo "❌ postgres, redis, and socket-proxy must publish zero host ports in infra/docker-compose.prod.yml"; exit 1; }
+          grep -q "./traefik/traefik.prod.yml:/etc/traefik/traefik.yml:ro" infra/docker-compose.prod.yml \
+            || { echo "❌ infra/docker-compose.prod.yml must mount infra/traefik/traefik.prod.yml"; exit 1; }
+          if grep -qE "insecure:\s*true" infra/traefik/traefik.prod.yml; then
+            echo "❌ infra/traefik/traefik.prod.yml must not enable api.insecure"
+            exit 1
+          fi
 
       - name: Verify all Drizzle schema tables match 0001_initial_schema.sql
         run: |
