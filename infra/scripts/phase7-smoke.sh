@@ -38,9 +38,17 @@ IMAGE_TAG="reapd-pr-701:g1-phase7a"
 API_PROD_IMAGE="reapd-api:phase7-smoke"
 WORKER_PROD_IMAGE="reapd-worker:phase7-smoke"
 TMP_APP_DIR=""
+HOST_PROBE_PID=""
+HOST_PROBE_PORT_FILE=""
 
 cleanup() {
   echo "🧹 Cleaning up Phase 7 smoke resources..."
+  if [[ -n "$HOST_PROBE_PID" ]]; then
+    kill "$HOST_PROBE_PID" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$HOST_PROBE_PORT_FILE" && -f "$HOST_PROBE_PORT_FILE" ]]; then
+    rm -f "$HOST_PROBE_PORT_FILE"
+  fi
   bash "$ROOT/infra/scripts/apply-network-isolation.sh" --remove >/dev/null 2>&1 || true
   docker rm -f -v "$PR1_CONTAINER" "$PR2_CONTAINER" >/dev/null 2>&1 || true
   docker rmi -f "$IMAGE_TAG" "$API_PROD_IMAGE" "$WORKER_PROD_IMAGE" >/dev/null 2>&1 || true
@@ -227,8 +235,98 @@ if [[ "$RUNTIME_TO_USE" == "runsc" ]]; then
 fi
 
 # ── 5. Apply DOCKER-USER + INPUT network isolation & verify enforcement ───────
-echo "🔒 Applying network isolation and testing reachability boundaries..."
+echo "🔒 Testing pre-isolation baseline and applying DOCKER-USER + INPUT isolation..."
+
+# Helper that runs an outbound TCP probe from inside PR1_CONTAINER:
+#   exit 0  -> TCP connected
+#   exit 42 -> TCP blocked / timed out / refused
+#   other   -> docker exec / harness error (never mistaken for "blocked")
+probe_from_preview() {
+  local host="$1"
+  local port="$2"
+  local rc=0
+  docker exec "$PR1_CONTAINER" node -e "
+    const net = require('node:net');
+    const sock = net.connect({ host: '$host', port: $port, timeout: 1500 });
+    sock.on('connect', () => { sock.destroy(); process.exit(0); });
+    sock.on('timeout', () => { sock.destroy(); process.exit(42); });
+    sock.on('error', () => { process.exit(42); });
+  " >/dev/null 2>&1 || rc=$?
+  return "$rc"
+}
+
+assert_reachable_from_preview() {
+  local label="$1"
+  local host="$2"
+  local port="$3"
+  local rc=0
+  probe_from_preview "$host" "$port" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    echo "❌ FAIL: expected $PR1_CONTAINER to reach $label ($host:$port) BEFORE isolation (exit=$rc)"
+    exit 1
+  fi
+  echo "   🔓 Pre-isolation baseline confirmed reachable: $PR1_CONTAINER -> $label ($host:$port)"
+}
+
+assert_blocked_from_preview() {
+  local label="$1"
+  local host="$2"
+  local port="$3"
+  local rc=0
+  probe_from_preview "$host" "$port" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    echo "❌ FAIL: preview container $PR1_CONTAINER was able to reach $label ($host:$port) — isolation breach!"
+    exit 1
+  fi
+  if [[ "$rc" -ne 42 ]]; then
+    echo "❌ FAIL: probe $PR1_CONTAINER -> $label ($host:$port) errored unexpectedly (exit=$rc, expected 42)"
+    exit 1
+  fi
+  echo "   🛡️  Blocked $PR1_CONTAINER -> $label ($host:$port)"
+}
+
+HOST_PROBE_PORT=""
+if [[ "$(uname -s)" == "Linux" ]]; then
+  # Ensure no stale rules from a prior run skew the baseline check
+  bash "$ROOT/infra/scripts/apply-network-isolation.sh" --remove >/dev/null 2>&1 || true
+
+  PR2_IP="$(docker inspect "$PR2_CONTAINER" --format '{{with index .NetworkSettings.Networks "reapd-preview-edge"}}{{.IPAddress}}{{end}}')"
+  EDGE_GW_IP="$(docker network inspect reapd-preview-edge --format '{{(index .IPAM.Config 0).Gateway}}')"
+  PG_CTRL_IP="$(docker inspect reapd-postgres --format '{{with index .NetworkSettings.Networks "reapd-control-internal"}}{{.IPAddress}}{{end}}')"
+  SP_CTRL_IP="$(docker inspect reapd-socket-proxy --format '{{with index .NetworkSettings.Networks "reapd-control-internal"}}{{.IPAddress}}{{end}}')"
+
+  # Start a temporary host TCP listener on 0.0.0.0 so the bridge gateway port is genuinely
+  # reachable before applying the INPUT rule (proving the firewall, not loopback binding, blocks it).
+  HOST_PROBE_PORT_FILE="$(mktemp /tmp/reapd-phase7-port-XXXXXX)"
+  node -e "
+    const fs = require('node:fs');
+    const net = require('node:net');
+    const srv = net.createServer((s) => s.end('ok'));
+    srv.listen(0, '0.0.0.0', () => {
+      fs.writeFileSync(process.argv[1], String(srv.address().port));
+    });
+  " "$HOST_PROBE_PORT_FILE" &
+  HOST_PROBE_PID=$!
+
+  for _ in {1..30}; do
+    if [[ -s "$HOST_PROBE_PORT_FILE" ]]; then
+      HOST_PROBE_PORT="$(cat "$HOST_PROBE_PORT_FILE")"
+      break
+    fi
+    sleep 0.1
+  done
+  if [[ -z "$HOST_PROBE_PORT" ]]; then
+    echo "❌ FAIL: temporary host TCP probe listener did not bind a port"
+    exit 1
+  fi
+
+  # Prove both targets ARE reachable before isolation so the post-isolation assertions aren't vacuous
+  assert_reachable_from_preview "sibling preview container ($PR2_CONTAINER)" "$PR2_IP" 3000
+  assert_reachable_from_preview "host gateway listener" "$EDGE_GW_IP" "$HOST_PROBE_PORT"
+fi
+
 bash "$ROOT/infra/scripts/apply-network-isolation.sh" --apply
+bash "$ROOT/infra/scripts/apply-network-isolation.sh" --check
 
 # 5a. Traefik -> Preview MUST still succeed
 BODY1="$(curl -fsSL --cacert "$CA_CERT" --resolve "$PR1_SUBDOMAIN.preview.localhost:443:127.0.0.1" "https://$PR1_SUBDOMAIN.preview.localhost/")"
@@ -239,40 +337,15 @@ fi
 echo "✅ Traefik -> preview ingress allowed ($BODY1)"
 
 if [[ "$(uname -s)" == "Linux" ]]; then
-  PR2_IP="$(docker inspect "$PR2_CONTAINER" --format '{{with index .NetworkSettings.Networks "reapd-preview-edge"}}{{.IPAddress}}{{end}}')"
-  EDGE_GW_IP="$(docker network inspect reapd-preview-edge --format '{{(index .IPAM.Config 0).Gateway}}')"
-  PG_CTRL_IP="$(docker inspect reapd-postgres --format '{{with index .NetworkSettings.Networks "reapd-control-internal"}}{{.IPAddress}}{{end}}')"
-  SP_CTRL_IP="$(docker inspect reapd-socket-proxy --format '{{with index .NetworkSettings.Networks "reapd-control-internal"}}{{.IPAddress}}{{end}}')"
-
-  # Helper that runs an outbound TCP probe from inside PR1_CONTAINER and expects it to fail/timeout
-  assert_blocked_from_preview() {
-    local label="$1"
-    local host="$2"
-    local port="$3"
-    if docker exec "$PR1_CONTAINER" node -e "
-      const net = require('node:net');
-      const sock = net.connect({ host: '$host', port: $port, timeout: 1500 });
-      sock.on('connect', () => { sock.destroy(); process.exit(0); });
-      sock.on('timeout', () => { sock.destroy(); process.exit(1); });
-      sock.on('error', () => { process.exit(1); });
-    " >/dev/null 2>&1; then
-      echo "❌ FAIL: preview container $PR1_CONTAINER was able to reach $label ($host:$port) — isolation breach!"
-      exit 1
-    fi
-    echo "   🛡️  Blocked $PR1_CONTAINER -> $label ($host:$port)"
-  }
-
-  # 5b. Preview <-> Preview lateral movement MUST be blocked
+  # 5b. Preview <-> Preview lateral movement MUST now be blocked
   assert_blocked_from_preview "sibling preview container ($PR2_CONTAINER)" "$PR2_IP" 3000
 
   # 5c. Preview -> Control-internal services MUST be blocked
   assert_blocked_from_preview "control-plane postgres" "$PG_CTRL_IP" 5432
   assert_blocked_from_preview "control-plane socket-proxy" "$SP_CTRL_IP" 2375
 
-  # 5d. Preview -> Host gateway services MUST be blocked
-  assert_blocked_from_preview "host gateway postgres (:5432)" "$EDGE_GW_IP" 5432
-  assert_blocked_from_preview "host gateway redis (:6379)" "$EDGE_GW_IP" 6379
-  assert_blocked_from_preview "host gateway socket-proxy (:2375)" "$EDGE_GW_IP" 2375
+  # 5d. Preview -> Host gateway listener (proven reachable before --apply) MUST now be blocked
+  assert_blocked_from_preview "host gateway listener" "$EDGE_GW_IP" "$HOST_PROBE_PORT"
 fi
 
 echo "✅ PASS: Phase 7a verification gate complete (prod Dockerfiles + compose + gVisor runsc + DOCKER-USER network isolation)"
