@@ -77,6 +77,8 @@ services:
       POSTGRES_DB: reapd
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      # Initializes schema automatically when postgres_data is empty on first production boot
+      - ../packages/db/src/migrations/0001_initial_schema.sql:/docker-entrypoint-initdb.d/0001_initial_schema.sql:ro
     networks:
       - control-internal
     healthcheck:
@@ -152,7 +154,23 @@ services:
       REAPD_CONTAINER_RUNTIME: ${REAPD_CONTAINER_RUNTIME:-runsc}
       GITHUB_APP_ID: ${GITHUB_APP_ID:-}
       GITHUB_PRIVATE_KEY: ${GITHUB_PRIVATE_KEY:-}
+      # Populated only when GITHUB_PRIVATE_KEY_PATH is set on the host (must be an absolute path readable by uid 1000)
+      GITHUB_PRIVATE_KEY_PATH: ${GITHUB_PRIVATE_KEY_PATH:+/run/secrets/github-app.pem}
+      NODE_EXTRA_CA_CERTS: /etc/reapd/rootCA.pem
+      REAPD_SMOKE_REQUIRED: ${REAPD_SMOKE_REQUIRED:-0}
+      REAPD_ISOLATION_MARKER: /run/reapd/isolation-ok
+      TMPDIR: /var/lib/reapd-build
       REAPD_DASHBOARD_PUBLIC_URL: ${REAPD_DASHBOARD_PUBLIC_URL:-http://localhost:3000}
+    volumes:
+      - build_tmp:/var/lib/reapd-build
+      - /run/reapd:/run/reapd:ro
+      - ${GITHUB_PRIVATE_KEY_PATH:-/dev/null}:/run/secrets/github-app.pem:ro
+      - type: bind
+        source: ./traefik/certs/rootCA.pem
+        target: /etc/reapd/rootCA.pem
+        read_only: true
+        bind:
+          create_host_path: false
     depends_on:
       postgres:
         condition: service_healthy
@@ -179,6 +197,9 @@ services:
       DATABASE_URL: postgresql://reapd:${POSTGRES_PASSWORD}@postgres:5432/reapd
       DOCKER_PROXY_HOST: socket-proxy
       DOCKER_PROXY_PORT: 2375
+      TMPDIR: /var/lib/reapd-build
+    volumes:
+      - build_tmp:/var/lib/reapd-build
     depends_on:
       postgres:
         condition: service_healthy
@@ -241,6 +262,8 @@ services:
 
 volumes:
   postgres_data:
+    driver: local
+  build_tmp:
     driver: local
 
 networks:

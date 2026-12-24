@@ -13,6 +13,7 @@ import { Redis } from 'ioredis';
 import { db, countDeploymentsByStatus } from '@reapd/db';
 import type { DeploymentStatus } from '@reapd/types';
 import { abortAllActiveBuilds, buildJobHandler, type BuildJobPayload } from './jobs/build.js';
+import { startIsolationGate, type IsolationGateHandle } from './isolation-gate.js';
 import { redactSecrets } from './logs/log-sink.js';
 import {
   registry,
@@ -27,6 +28,7 @@ import { startReconciler } from './reconciler/index.js';
 
 export * from './builder/git-clone.js';
 export * from './builder/image-builder.js';
+export * from './isolation-gate.js';
 export * from './jobs/build.js';
 export * from './logs/log-sink.js';
 export * from './reconciler/index.js';
@@ -87,12 +89,22 @@ if (isMainModule) {
 
   let redis: Redis | null = null;
   let worker: Worker<BuildJobPayload> | null = null;
+  const isolationMarker = process.env['REAPD_ISOLATION_MARKER']?.trim();
+  let isolationGate: IsolationGateHandle | null = null;
   if (enableWorker && redisUrl) {
     redis = new Redis(redisUrl, { maxRetriesPerRequest: null });
     worker = new Worker<BuildJobPayload>(queueName, buildJobHandler, {
       connection: redis,
       concurrency: 2,
+      autorun: !isolationMarker,
     });
+
+    if (isolationMarker) {
+      isolationGate = startIsolationGate({
+        markerPath: isolationMarker,
+        worker,
+      });
+    }
 
     worker.on('ready', () => {
       console.log('👷 BullMQ build worker ready and listening on queue "build"');
@@ -226,6 +238,7 @@ if (isMainModule) {
     setTimeout(() => process.exit(1), 8_000).unref();
     // Stop timers and signal active builds to abort FIRST before awaiting any Redis/network close.
     clearInterval(metricsPoller);
+    isolationGate?.stop();
     stopReconciler?.();
     abortAllActiveBuilds();
     // Prometheus keeps scrape connections alive; drop them so close() can complete immediately.

@@ -1,0 +1,12 @@
+# infra/systemd/reapd-network-check.service
+# Periodic verification unit triggered by `reapd-network-check.timer`.
+# Removes `/run/reapd/isolation-ok` (pausing worker job intake) if firewall rules
+# or `bridge-nf-call-iptables` drift or are flushed externally.
+
+[Unit]
+Description=Verify reapd DOCKER-USER and INPUT network isolation
+After=reapd-network-isolation.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/reapd/infra/scripts/apply-network-isolation.sh --check

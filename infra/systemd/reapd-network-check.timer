@@ -1,0 +1,14 @@
+# infra/systemd/reapd-network-check.timer
+# Runs `reapd-network-check.service` every 30 seconds to keep `/run/reapd/isolation-ok`
+# synchronized with actual kernel iptables + br_netfilter state.
+
+[Unit]
+Description=Re-verify reapd network isolation every 30s
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

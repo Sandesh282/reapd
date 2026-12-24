@@ -61,12 +61,14 @@ Docker Compose (`infra/docker-compose.prod.yml`) cannot configure or persist hos
    ```bash
    bash infra/scripts/prod-up.sh
    ```
-2. **Persist firewall rules across host reboots** with the bundled systemd unit (adjust `/opt/reapd` in the unit file if deployed elsewhere):
+2. **Persist firewall rules across host reboots (and continuously re-verify every 30s)** with the bundled systemd units (adjust `/opt/reapd` in the unit files if deployed elsewhere):
    ```bash
    sudo cp infra/systemd/reapd-network-isolation.service /etc/systemd/system/
+   sudo cp infra/systemd/reapd-network-check.service infra/systemd/reapd-network-check.timer /etc/systemd/system/
    sudo systemctl daemon-reload
-   sudo systemctl enable --now reapd-network-isolation.service
+   sudo systemctl enable --now reapd-network-isolation.service reapd-network-check.timer
    ```
+   `apply-network-isolation.sh` atomically swaps the `REAPD-EDGE-FWD` and `REAPD-EDGE-IN` chains via `iptables-restore --noflush`, requires `net.bridge.bridge-nf-call-iptables=1`, and writes `/run/reapd/isolation-ok` only when full chain verification passes. In production (`REAPD_ISOLATION_MARKER=/run/reapd/isolation-ok`), `reapd-worker` starts paused and refuses to consume or boot preview containers whenever that marker is absent.
 3. **Verify isolation at any time:**
    ```bash
    bash infra/scripts/apply-network-isolation.sh --check

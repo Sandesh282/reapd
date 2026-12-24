@@ -37,6 +37,7 @@ jobs:
             "packages/docker-client/src/log-demux.test.ts"
             "packages/db/src/repositories/deployments.test.ts"
             "apps/worker/src/builder/git-clone.test.ts"
+            "apps/worker/src/isolation-gate.test.ts"
             "apps/worker/src/logs/log-sink.test.ts"
             "apps/worker/src/reconciler/reconciler.test.ts"
             "apps/worker/src/smoke/smoke-runner.test.ts"

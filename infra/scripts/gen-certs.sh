@@ -28,10 +28,15 @@ mkcert \
   "*.preview.localhost" \
   "preview.localhost"
 
+# Copy ONLY the public root CA certificate (never rootCA-key.pem) with 0644 permissions
+# so the non-root containerized production worker can trust Traefik's TLS certificate.
+install -m 0644 "$(mkcert -CAROOT)/rootCA.pem" "$CERT_DIR/rootCA.pem"
+
 echo ""
 echo "✅ Certificates generated:"
 echo "   $CERT_DIR/preview.localhost.pem"
 echo "   $CERT_DIR/preview.localhost-key.pem"
+echo "   $CERT_DIR/rootCA.pem"
 echo ""
 echo "⚡ These are already trusted by Chrome/Safari via mkcert -install."
 echo "   Firefox: brew install nss && mkcert -install"

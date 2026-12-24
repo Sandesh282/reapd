@@ -8,6 +8,7 @@ import { AbortError } from '@reapd/docker-client';
 import {
   evaluateSmokeProbe,
   isAllowedSmokeRequestUrl,
+  isSmokeRequiredEnv,
   runPlaywrightSmokeCheck,
   sanitizeSmokeErrorText,
   shouldFailSmoke,
@@ -61,6 +62,13 @@ void test('isAllowedSmokeRequestUrl enforces exact preview origin for *.localhos
 });
 
 void test('shouldFailSmoke fails on FAILED and TIMED_OUT and respects smokeRequired for SKIPPED', () => {
+  assert.equal(isSmokeRequiredEnv(undefined), false);
+  assert.equal(isSmokeRequiredEnv('0'), false);
+  assert.equal(isSmokeRequiredEnv('false'), false);
+  assert.equal(isSmokeRequiredEnv('1'), true);
+  assert.equal(isSmokeRequiredEnv('true'), true);
+  assert.equal(isSmokeRequiredEnv(' TRUE '), true);
+
   assert.equal(shouldFailSmoke('PASSED', false), false);
   assert.equal(shouldFailSmoke('PASSED', true), false);
   assert.equal(shouldFailSmoke('FAILED', false), true);

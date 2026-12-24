@@ -10,6 +10,7 @@
 Description=Apply reapd DOCKER-USER and INPUT network isolation rules
 After=docker.service network-online.target
 Requires=docker.service
+PartOf=docker.service
 Wants=network-online.target
 
 [Service]

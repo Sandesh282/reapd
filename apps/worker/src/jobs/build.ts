@@ -31,6 +31,7 @@ import { cloneRepoAtSha } from '../builder/git-clone.js';
 import { buildDockerImage } from '../builder/image-builder.js';
 import { getInstallationToken } from '../github/auth.js';
 import { upsertPrComment } from '../github/pr-comment.js';
+import { assertIsolationVerified } from '../isolation-gate.js';
 import { createLogSink, type LogSink, redactSecrets } from '../logs/log-sink.js';
 import {
   buildDurationSeconds,
@@ -191,6 +192,9 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
       `[reapd] Deployment ${deploymentId} (gen ${generation}, commit ${shortSha}) -> BUILDING`,
     );
 
+    // Defense-in-depth: fail closed if a job was already in flight when host firewall isolation dropped.
+    assertIsolationVerified();
+
     const authToken = repoUrl.startsWith('https://github.com/')
       ? await getInstallationToken({
           installationId,
@@ -295,6 +299,13 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
     if (ac.signal.aborted) {
       await removeImage(docker, imageTag).catch(() => {});
       throw new AbortError('Deployment superseded before creating preview container');
+    }
+
+    try {
+      assertIsolationVerified();
+    } catch (isoErr) {
+      await removeImage(docker, imageTag).catch(() => {});
+      throw isoErr;
     }
 
     const container = await createPreviewContainer(docker, {

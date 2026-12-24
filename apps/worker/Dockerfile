@@ -28,6 +28,10 @@ COPY packages/db ./packages/db
 COPY packages/docker-client ./packages/docker-client
 COPY apps/worker ./apps/worker
 
+# Shared TMPDIR mountpoint for `worker` and `reconciler` in production Compose.
+# Creating and chowning it before `USER node` ensures a fresh named volume inherits uid=1000 ownership.
+RUN mkdir -p /var/lib/reapd-build && chown node:node /var/lib/reapd-build
+
 USER node
 EXPOSE 9091 9092
 CMD ["node", "--import", "tsx", "apps/worker/src/index.ts"]

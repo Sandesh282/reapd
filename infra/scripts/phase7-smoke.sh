@@ -75,7 +75,41 @@ for (const internalSvc of ['postgres', 'redis', 'socket-proxy']) {
     `Expected ${internalSvc} to publish 0 host ports in docker-compose.prod.yml, found ${JSON.stringify(ports)}`
   );
 }
-console.log('✅ docker-compose.prod.yml exposes zero host ports on postgres, redis, and socket-proxy');
+
+// Verify Postgres mounts 0001_initial_schema.sql into /docker-entrypoint-initdb.d
+const pgVolumes = cfg.services?.postgres?.volumes ?? [];
+assert.ok(
+  pgVolumes.some((v) => String(v.target ?? '').startsWith('/docker-entrypoint-initdb.d/') && v.read_only),
+  'Expected postgres in docker-compose.prod.yml to mount 0001_initial_schema.sql read-only into /docker-entrypoint-initdb.d/'
+);
+
+// Verify worker & reconciler share build_tmp on /var/lib/reapd-build and worker enforces CA + isolation marker
+const workerEnv = cfg.services?.worker?.environment ?? {};
+const reconcilerEnv = cfg.services?.reconciler?.environment ?? {};
+assert.equal(workerEnv.TMPDIR, '/var/lib/reapd-build');
+assert.equal(reconcilerEnv.TMPDIR, '/var/lib/reapd-build');
+assert.equal(workerEnv.NODE_EXTRA_CA_CERTS, '/etc/reapd/rootCA.pem');
+assert.equal(workerEnv.REAPD_ISOLATION_MARKER, '/run/reapd/isolation-ok');
+assert.ok('REAPD_SMOKE_REQUIRED' in workerEnv, 'Expected worker to forward REAPD_SMOKE_REQUIRED');
+
+for (const roleSvc of ['worker', 'reconciler']) {
+  const vols = cfg.services?.[roleSvc]?.volumes ?? [];
+  assert.ok(
+    vols.some((v) => v.source === 'build_tmp' && v.target === '/var/lib/reapd-build'),
+    `Expected ${roleSvc} to mount shared build_tmp volume at /var/lib/reapd-build`
+  );
+}
+const workerVols = cfg.services?.worker?.volumes ?? [];
+assert.ok(
+  workerVols.some((v) => v.target === '/etc/reapd/rootCA.pem' && v.read_only && v.bind?.create_host_path === false),
+  'Expected worker to bind-mount rootCA.pem read-only with create_host_path: false'
+);
+assert.ok(
+  workerVols.some((v) => v.target === '/run/reapd' && v.read_only),
+  'Expected worker to bind-mount /run/reapd read-only for isolation marker checks'
+);
+
+console.log('✅ docker-compose.prod.yml exposes zero internal host ports and wires schema init, shared build_tmp, CA trust, and isolation marker');
 NODE_EOF
 
 # ── 2. Build production Dockerfiles & verify non-root runtime ────────────────
@@ -89,7 +123,7 @@ if [[ "$API_UID" == "0" || "$WORKER_UID" == "0" ]]; then
   echo "❌ FAIL: production images must run as non-root user (got api=$API_UID, worker=$WORKER_UID)"
   exit 1
 fi
-docker run --rm --entrypoint sh "$WORKER_PROD_IMAGE" -c "git --version >/dev/null && docker --version >/dev/null && docker buildx version >/dev/null"
+docker run --rm --entrypoint sh "$WORKER_PROD_IMAGE" -c "git --version >/dev/null && docker --version >/dev/null && docker buildx version >/dev/null && test -d /var/lib/reapd-build && test -w /var/lib/reapd-build"
 # The CMD is `node --import tsx ...`; prove tsx resolves inside both images (it's a devDependency,
 # so an `npm ci` that omits dev deps under NODE_ENV=production would crash the container on start).
 for img in "$API_PROD_IMAGE" "$WORKER_PROD_IMAGE"; do
@@ -346,6 +380,34 @@ if [[ "$(uname -s)" == "Linux" ]]; then
 
   # 5d. Preview -> Host gateway listener (proven reachable before --apply) MUST now be blocked
   assert_blocked_from_preview "host gateway listener" "$EDGE_GW_IP" "$HOST_PROBE_PORT"
+
+  # 5e. Marker creation, rule-order tamper detection, and atomic self-healing
+  if [[ ! -r /run/reapd/isolation-ok ]]; then
+    echo "❌ FAIL: expected /run/reapd/isolation-ok to exist and be world-readable after --apply"
+    exit 1
+  fi
+  # Insert a no-op rule ahead of REAPD-EDGE-FWD at DOCKER-USER position 1 -> --check MUST fail and delete marker
+  sudo iptables -w 10 -I DOCKER-USER 1 -m comment --comment "reapd-phase7-tamper-probe"
+  if bash "$ROOT/infra/scripts/apply-network-isolation.sh" --check >/dev/null 2>&1; then
+    sudo iptables -w 10 -D DOCKER-USER -m comment --comment "reapd-phase7-tamper-probe" 2>/dev/null || true
+    echo "❌ FAIL: expected apply-network-isolation.sh --check to fail when REAPD-EDGE-FWD is displaced from rule #1"
+    exit 1
+  fi
+  if [[ -e /run/reapd/isolation-ok ]]; then
+    sudo iptables -w 10 -D DOCKER-USER -m comment --comment "reapd-phase7-tamper-probe" 2>/dev/null || true
+    echo "❌ FAIL: expected failed --check to delete /run/reapd/isolation-ok"
+    exit 1
+  fi
+  # Clean up probe rule, re-apply, and confirm --check succeeds with no duplicate jump rules
+  sudo iptables -w 10 -D DOCKER-USER -m comment --comment "reapd-phase7-tamper-probe" 2>/dev/null || true
+  bash "$ROOT/infra/scripts/apply-network-isolation.sh" --apply
+  bash "$ROOT/infra/scripts/apply-network-isolation.sh" --check
+  JUMP_COUNT="$(sudo iptables -w 10 -S DOCKER-USER | grep -c '^[-]A DOCKER-USER -j REAPD-EDGE-FWD$' || true)"
+  if [[ "$JUMP_COUNT" != "1" || ! -r /run/reapd/isolation-ok ]]; then
+    echo "❌ FAIL: expected exactly 1 REAPD-EDGE-FWD jump and restored /run/reapd/isolation-ok (got jumps=$JUMP_COUNT)"
+    exit 1
+  fi
+  echo "   🔒 Verified /run/reapd/isolation-ok marker lifecycle and DOCKER-USER rule-order tamper detection"
 fi
 
 echo "✅ PASS: Phase 7a verification gate complete (prod Dockerfiles + compose + gVisor runsc + DOCKER-USER network isolation)"
