@@ -63,7 +63,9 @@ echo "🔍 Validating infra/docker-compose.prod.yml security posture..."
 PROD_CFG="$(docker compose --env-file .env.example -f infra/docker-compose.prod.yml config --format json)"
 node - "$PROD_CFG" <<'NODE_EOF'
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const cfg = JSON.parse(process.argv[2]);
+const rawCompose = fs.readFileSync('infra/docker-compose.prod.yml', 'utf8');
 
 for (const internalSvc of ['postgres', 'redis', 'socket-proxy']) {
   const svc = cfg.services?.[internalSvc];
@@ -100,8 +102,17 @@ for (const roleSvc of ['worker', 'reconciler']) {
   );
 }
 const workerVols = cfg.services?.worker?.volumes ?? [];
+// Note: older compose-go versions declare `CreateHostPath bool` with `json:"create_host_path,omitempty"`,
+// which omits `create_host_path` from JSON when `false` (emitting `true` only when enabled), whereas
+// newer compose-go emits `"create_host_path": false`. Check both JSON (`!== true`) and YAML declaration.
 assert.ok(
-  workerVols.some((v) => v.target === '/etc/reapd/rootCA.pem' && v.read_only && v.bind?.create_host_path === false),
+  workerVols.some(
+    (v) =>
+      v.type === 'bind' &&
+      v.target === '/etc/reapd/rootCA.pem' &&
+      v.read_only === true &&
+      v.bind?.create_host_path !== true
+  ) && /target:\s*\/etc\/reapd\/rootCA\.pem[\s\S]{0,160}?create_host_path:\s*false/.test(rawCompose),
   'Expected worker to bind-mount rootCA.pem read-only with create_host_path: false'
 );
 assert.ok(
@@ -386,20 +397,21 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     echo "❌ FAIL: expected /run/reapd/isolation-ok to exist and be world-readable after --apply"
     exit 1
   fi
-  # Insert a no-op rule ahead of REAPD-EDGE-FWD at DOCKER-USER position 1 -> --check MUST fail and delete marker
-  sudo iptables -w 10 -I DOCKER-USER 1 -m comment --comment "reapd-phase7-tamper-probe"
+  # Insert a no-op RFC 5737 TEST-NET-2 rule ahead of REAPD-EDGE-FWD at DOCKER-USER position 1
+  # (uses built-in IP match + RETURN so no optional xt_comment kernel module is required)
+  sudo iptables -w 10 -I DOCKER-USER 1 -s 198.51.100.254/32 -j RETURN
   if bash "$ROOT/infra/scripts/apply-network-isolation.sh" --check >/dev/null 2>&1; then
-    sudo iptables -w 10 -D DOCKER-USER -m comment --comment "reapd-phase7-tamper-probe" 2>/dev/null || true
+    sudo iptables -w 10 -D DOCKER-USER -s 198.51.100.254/32 -j RETURN 2>/dev/null || true
     echo "❌ FAIL: expected apply-network-isolation.sh --check to fail when REAPD-EDGE-FWD is displaced from rule #1"
     exit 1
   fi
   if [[ -e /run/reapd/isolation-ok ]]; then
-    sudo iptables -w 10 -D DOCKER-USER -m comment --comment "reapd-phase7-tamper-probe" 2>/dev/null || true
+    sudo iptables -w 10 -D DOCKER-USER -s 198.51.100.254/32 -j RETURN 2>/dev/null || true
     echo "❌ FAIL: expected failed --check to delete /run/reapd/isolation-ok"
     exit 1
   fi
   # Clean up probe rule, re-apply, and confirm --check succeeds with no duplicate jump rules
-  sudo iptables -w 10 -D DOCKER-USER -m comment --comment "reapd-phase7-tamper-probe" 2>/dev/null || true
+  sudo iptables -w 10 -D DOCKER-USER -s 198.51.100.254/32 -j RETURN 2>/dev/null || true
   bash "$ROOT/infra/scripts/apply-network-isolation.sh" --apply
   bash "$ROOT/infra/scripts/apply-network-isolation.sh" --check
   JUMP_COUNT="$(sudo iptables -w 10 -S DOCKER-USER | grep -c '^[-]A DOCKER-USER -j REAPD-EDGE-FWD$' || true)"

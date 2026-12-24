@@ -165,7 +165,7 @@ ensure_first_hook() {
   # so rule #1 stays active throughout.
   dup_nums="$(
     ipt -L "$parent_chain" --line-numbers -n 2>/dev/null \
-      | awk -v target="$target_chain" '$1 ~ /^[0-9]+$/ && $1 > 1 && $2 == target { print $1 }' \
+      | awk -v target="$target_chain" '$1 ~ /^[0-9]+$/ && ($1 + 0) > 1 && $2 == target { print $1 }' \
       | sort -rn
   )"
   for num in $dup_nums; do
