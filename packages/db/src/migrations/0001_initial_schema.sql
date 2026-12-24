@@ -2,6 +2,9 @@
 -- reapd PRD v2.2 — complete initial schema
 -- Run via: psql $DATABASE_URL -f this_file
 
+-- Transactional DDL: an interrupted bootstrap rolls back cleanly so retries start from empty state.
+BEGIN;
+
 -- ── Enum types ────────────────────────────────────────────────────────────────
 
 CREATE TYPE deployment_status AS ENUM (
@@ -133,4 +136,6 @@ CREATE TABLE webhook_deliveries (
   event_type  VARCHAR(64) NOT NULL,
   received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+COMMIT;
 

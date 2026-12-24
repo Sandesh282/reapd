@@ -78,11 +78,21 @@ for (const internalSvc of ['postgres', 'redis', 'socket-proxy']) {
   );
 }
 
-// Verify Postgres mounts 0001_initial_schema.sql into /docker-entrypoint-initdb.d
+// Verify Postgres mounts 0001_initial_schema.sql into /docker-entrypoint-initdb.d and Redis persists AOF to redis_data
 const pgVolumes = cfg.services?.postgres?.volumes ?? [];
 assert.ok(
   pgVolumes.some((v) => String(v.target ?? '').startsWith('/docker-entrypoint-initdb.d/') && v.read_only),
   'Expected postgres in docker-compose.prod.yml to mount 0001_initial_schema.sql read-only into /docker-entrypoint-initdb.d/'
+);
+const redisCmd = cfg.services?.redis?.command ?? [];
+const redisVols = cfg.services?.redis?.volumes ?? [];
+assert.ok(
+  Array.isArray(redisCmd) && redisCmd.includes('--appendonly') && redisCmd.includes('yes'),
+  'Expected redis in docker-compose.prod.yml to enable AOF persistence (--appendonly yes)'
+);
+assert.ok(
+  redisVols.some((v) => v.source === 'redis_data' && v.target === '/data'),
+  'Expected redis in docker-compose.prod.yml to mount persistent redis_data volume at /data'
 );
 
 // Verify worker & reconciler share build_tmp on /var/lib/reapd-build and worker enforces CA + isolation marker
@@ -419,7 +429,20 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     echo "❌ FAIL: expected exactly 1 REAPD-EDGE-FWD jump and restored /run/reapd/isolation-ok (got jumps=$JUMP_COUNT)"
     exit 1
   fi
-  echo "   🔒 Verified /run/reapd/isolation-ok marker lifecycle and DOCKER-USER rule-order tamper detection"
+
+  # Verify --revoke withdraws the intake marker while keeping firewall isolation active
+  bash "$ROOT/infra/scripts/apply-network-isolation.sh" --revoke
+  if [[ -e /run/reapd/isolation-ok ]]; then
+    echo "❌ FAIL: expected --revoke to delete /run/reapd/isolation-ok"
+    exit 1
+  fi
+  assert_blocked_from_preview "sibling preview container during --revoke" "$PR2_IP" 3000
+  bash "$ROOT/infra/scripts/apply-network-isolation.sh" --check
+  if [[ ! -r /run/reapd/isolation-ok ]]; then
+    echo "❌ FAIL: expected --check after --revoke to restore /run/reapd/isolation-ok"
+    exit 1
+  fi
+  echo "   🔒 Verified /run/reapd/isolation-ok marker lifecycle, --revoke behavior, and DOCKER-USER tamper detection"
 fi
 
 echo "✅ PASS: Phase 7a verification gate complete (prod Dockerfiles + compose + gVisor runsc + DOCKER-USER network isolation)"

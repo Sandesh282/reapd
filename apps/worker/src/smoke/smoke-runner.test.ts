@@ -62,7 +62,18 @@ void test('isAllowedSmokeRequestUrl enforces exact preview origin for *.localhos
 });
 
 void test('shouldFailSmoke fails on FAILED and TIMED_OUT and respects smokeRequired for SKIPPED', () => {
-  assert.equal(isSmokeRequiredEnv(undefined), false);
+  // Passing `undefined` activates the default parameter (`process.env['REAPD_SMOKE_REQUIRED']`),
+  // so clear it during this assertion and restore in `finally`.
+  const prevSmokeRequired = process.env['REAPD_SMOKE_REQUIRED'];
+  delete process.env['REAPD_SMOKE_REQUIRED'];
+  try {
+    assert.equal(isSmokeRequiredEnv(undefined), false);
+    assert.equal(isSmokeRequiredEnv(), false);
+  } finally {
+    if (prevSmokeRequired !== undefined) {
+      process.env['REAPD_SMOKE_REQUIRED'] = prevSmokeRequired;
+    }
+  }
   assert.equal(isSmokeRequiredEnv('0'), false);
   assert.equal(isSmokeRequiredEnv('false'), false);
   assert.equal(isSmokeRequiredEnv('1'), true);

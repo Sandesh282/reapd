@@ -19,7 +19,8 @@ RemainAfterExit=yes
 # Wait up to 60s on boot for Docker's `restart: unless-stopped` to bring up `reapd-traefik`
 # on `reapd-preview-edge`, then apply and verify the firewall chains.
 ExecStart=/usr/bin/env bash -c 'for _ in $(seq 1 30); do /opt/reapd/infra/scripts/apply-network-isolation.sh --apply && /opt/reapd/infra/scripts/apply-network-isolation.sh --check && exit 0; sleep 2; done; exit 1'
-ExecStop=/opt/reapd/infra/scripts/apply-network-isolation.sh --remove
+# Revoke the intake marker on stop while keeping firewall chains in place for any still-running preview containers
+ExecStop=/opt/reapd/infra/scripts/apply-network-isolation.sh --revoke
 
 [Install]
 WantedBy=multi-user.target

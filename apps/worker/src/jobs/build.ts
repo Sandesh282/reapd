@@ -258,6 +258,15 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
       throw new AbortError('Deployment superseded before container start');
     }
 
+    // Check host firewall isolation BEFORE recording STARTING or destructively replacing
+    // an existing LIVE preview container/image from a prior generation on the same PR.
+    try {
+      assertIsolationVerified();
+    } catch (isoErr) {
+      await removeImage(docker, imageTag).catch(() => {});
+      throw isoErr;
+    }
+
     const startTrans = await transitionDeploymentStatus(db, {
       deploymentId,
       toStatus: 'STARTING',

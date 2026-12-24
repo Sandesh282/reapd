@@ -95,7 +95,9 @@ services:
     restart: unless-stopped
     environment:
       REDISCLI_AUTH: ${REDIS_PASSWORD:?run `npm run env:init` to generate .env}
-    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction", "--save", "", "--requirepass", "${REDIS_PASSWORD}"]
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction", "--save", "", "--appendonly", "yes", "--appendfsync", "everysec", "--requirepass", "${REDIS_PASSWORD}"]
+    volumes:
+      - redis_data:/data
     networks:
       - control-internal
     healthcheck:
@@ -264,6 +266,8 @@ volumes:
   postgres_data:
     driver: local
   build_tmp:
+    driver: local
+  redis_data:
     driver: local
 
 networks:

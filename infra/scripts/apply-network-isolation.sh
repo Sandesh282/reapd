@@ -7,9 +7,12 @@
 #             and `REAPD-EDGE-IN` (INPUT) via `iptables-restore --noflush`, purges
 #             pre-existing preview conntrack flows, verifies exact chain state, and
 #             writes `/run/reapd/isolation-ok`.
-#   --check   Verifies `bridge-nf-call-iptables=1`, first-rule jumps in `DOCKER-USER`
-#             and `INPUT`, and exact rule order/content in both chains. Writes the
-#             isolation marker on success; deletes it and exits non-zero on mismatch.
+#   --check   Verifies `bridge-nf-call-iptables=1`, first-rule jumps in `FORWARD`,
+#             `DOCKER-USER`, and `INPUT`, and exact rule order/content in both chains.
+#             Atomically writes the isolation marker on success; deletes it and exits
+#             non-zero on mismatch.
+#   --revoke  Deletes `/run/reapd/isolation-ok` to stop worker intake while keeping
+#             `DOCKER-USER` and `INPUT` firewall rules active for any running previews.
 #   --remove  Deletes the isolation marker and cleanly removes `REAPD-EDGE-FWD` and
 #             `REAPD-EDGE-IN` chains.
 #
@@ -30,9 +33,9 @@ TRAEFIK_CONTAINER="${REAPD_TRAEFIK_CONTAINER:-reapd-traefik}"
 MODE="${1:---apply}"
 
 case "$MODE" in
-  --apply|--check|--remove) ;;
+  --apply|--check|--revoke|--remove) ;;
   *)
-    echo "Usage: $0 [--apply|--check|--remove]" >&2
+    echo "Usage: $0 [--apply|--check|--revoke|--remove]" >&2
     exit 2
     ;;
 esac
@@ -95,6 +98,14 @@ cleanup_chains() {
     ipt -X "$IN_CHAIN"
   fi
 }
+
+# Revoke worker intake marker without tearing down active firewall rules (used by systemd ExecStop
+# so any still-running preview containers remain isolated while the service stops).
+if [[ "$MODE" == "--revoke" ]]; then
+  $SUDO rm -f "$MARKER" 2>/dev/null || true
+  echo "🔒 [network-isolation] Revoked $MARKER (firewall rules kept active)"
+  exit 0
+fi
 
 if [[ "$MODE" == "--remove" ]]; then
   $SUDO rm -f "$MARKER" 2>/dev/null || true
@@ -176,6 +187,8 @@ ensure_first_hook() {
 verify() {
   [[ "$(cat "$BRIDGE_NF" 2>/dev/null || true)" == "1" ]] \
     || fail "bridge-nf-call-iptables is not 1: same-bridge lateral traffic bypasses iptables"
+  [[ "$(first_rule FORWARD)" == "-A FORWARD -j DOCKER-USER" ]] \
+    || fail "DOCKER-USER is not the first rule in FORWARD"
   [[ "$(first_rule DOCKER-USER)" == "-A DOCKER-USER -j $FWD_CHAIN" ]] \
     || fail "$FWD_CHAIN is not the first rule in DOCKER-USER"
   [[ "$(first_rule INPUT)" == "-A INPUT -j $IN_CHAIN" ]] \
@@ -187,8 +200,12 @@ verify() {
 
   # Explicit permissions (0755 dir, 0644 file) so non-root uid=1000(node) inside
   # reapd-worker can stat the marker even when root runs with a restrictive umask (077).
+  # Install to a sibling temp file and rename(2) over $MARKER so concurrent readers never
+  # observe a transient ENOENT during periodic 30s --check runs (GNU install unlinks first).
   $SUDO install -d -m 0755 "$MARKER_DIR"
-  $SUDO install -m 0644 /dev/null "$MARKER"
+  local tmp_marker="$MARKER_DIR/.isolation-ok.$$.tmp"
+  $SUDO install -m 0644 /dev/null "$tmp_marker"
+  $SUDO mv -f "$tmp_marker" "$MARKER"
   echo "✅ [network-isolation] Verified active DOCKER-USER + INPUT isolation on $BRIDGE_IF (Traefik $TRAEFIK_EDGE_IP)"
 }
 
@@ -215,6 +232,7 @@ $SUDO sysctl -q -w net.bridge.bridge-nf-call-iptables=1 >/dev/null 2>&1 || true
 } | $SUDO iptables-restore -w 10 --noflush || fail "iptables-restore failed; previous rules kept"
 
 ipt -L DOCKER-USER -n >/dev/null 2>&1 || ipt -N DOCKER-USER
+ensure_first_hook FORWARD DOCKER-USER
 ensure_first_hook DOCKER-USER "$FWD_CHAIN"
 ensure_first_hook INPUT "$IN_CHAIN"
 
