@@ -26,9 +26,10 @@ import {
   pollUntilHealthy,
   removeImage,
 } from '@reapd/docker-client';
-import type { BuildLogEndStatus, DeploymentStatus } from '@reapd/types';
+import type { BuildLogEndStatus, DeploymentStatus, ResolvedReapdConfig } from '@reapd/types';
 import { cloneRepoAtSha } from '../builder/git-clone.js';
 import { buildDockerImage } from '../builder/image-builder.js';
+import { loadRepoReapdConfig } from '../builder/reapd-config.js';
 import { getInstallationToken } from '../github/auth.js';
 import { upsertPrComment } from '../github/pr-comment.js';
 import { assertIsolationVerified } from '../isolation-gate.js';
@@ -216,36 +217,59 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
       },
     });
 
-    const buildStartMs = Date.now();
-    let buildResultLabel: 'succeeded' | 'failed' | 'aborted' = 'failed';
+    let repoConfig!: ResolvedReapdConfig;
     try {
-      sink.write('system', 'stdout', `[reapd] Building image ${imageTag} with BuildKit...`);
-      const built = await buildDockerImage({
-        contextDir: cloned.workDir,
-        ...(job.data.subpath ? { subpath: job.data.subpath } : {}),
-        imageTag,
-        deploymentId,
-        subdomain,
-        signal: ac.signal,
-        onLog: (stream, line) => {
-          console.log(`[build:${subdomain}] ${redactSecrets(line)}`);
-          sink?.write('build', stream, line);
-        },
-      });
-      buildDurationMs = built.buildDurationMs;
-      buildResultLabel = 'succeeded';
-      sink.write('system', 'stdout', `[reapd] Image ${imageTag} built in ${buildDurationMs}ms`);
-    } catch (buildErr) {
-      if (ac.signal.aborted || buildErr instanceof AbortError) {
-        buildResultLabel = 'aborted';
+      const loadedConfig = await loadRepoReapdConfig(cloned.workDir);
+      repoConfig = loadedConfig.config;
+      if (loadedConfig.found) {
+        sink.write(
+          'system',
+          'stdout',
+          `[reapd] Loaded reapd.json (context=${repoConfig.context}, dockerfile=${repoConfig.dockerfile ?? 'Dockerfile'}, port=${repoConfig.port}, health=${repoConfig.healthPath}, memory=${Math.round(repoConfig.memoryBytes / (1024 * 1024))}MB)`,
+        );
       }
-      throw buildErr;
+      for (const clamped of loadedConfig.clampedFields) {
+        sink.write('system', 'stderr', `[reapd] Clamped reapd.json ${clamped} to host ceiling`);
+      }
+
+      const effectiveSubpath =
+        job.data.subpath ?? (repoConfig.context !== '.' ? repoConfig.context : undefined);
+      const effectiveDockerfile = job.data.subpath ? undefined : repoConfig.dockerfile;
+
+      const buildStartMs = Date.now();
+      let buildResultLabel: 'succeeded' | 'failed' | 'aborted' = 'failed';
+      try {
+        sink.write('system', 'stdout', `[reapd] Building image ${imageTag} with BuildKit...`);
+        const built = await buildDockerImage({
+          contextDir: cloned.workDir,
+          ...(effectiveSubpath ? { subpath: effectiveSubpath } : {}),
+          ...(effectiveDockerfile ? { dockerfile: effectiveDockerfile } : {}),
+          buildTimeoutMs: repoConfig.buildTimeoutMs,
+          imageTag,
+          deploymentId,
+          subdomain,
+          signal: ac.signal,
+          onLog: (stream, line) => {
+            console.log(`[build:${subdomain}] ${redactSecrets(line)}`);
+            sink?.write('build', stream, line);
+          },
+        });
+        buildDurationMs = built.buildDurationMs;
+        buildResultLabel = 'succeeded';
+        sink.write('system', 'stdout', `[reapd] Image ${imageTag} built in ${buildDurationMs}ms`);
+      } catch (buildErr) {
+        if (ac.signal.aborted || buildErr instanceof AbortError) {
+          buildResultLabel = 'aborted';
+        }
+        throw buildErr;
+      } finally {
+        const measuredMs =
+          buildResultLabel === 'succeeded' && buildDurationMs !== null
+            ? buildDurationMs
+            : Date.now() - buildStartMs;
+        buildDurationSeconds.observe({ result: buildResultLabel }, Math.max(0, measuredMs / 1000));
+      }
     } finally {
-      const measuredMs =
-        buildResultLabel === 'succeeded' && buildDurationMs !== null
-          ? buildDurationMs
-          : Date.now() - buildStartMs;
-      buildDurationSeconds.observe({ result: buildResultLabel }, Math.max(0, measuredMs / 1000));
       await cloned.cleanup().catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         console.warn(`⚠️  Failed to remove temp clone dir: ${msg}`);
@@ -321,12 +345,16 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
       deploymentId,
       imageTag,
       subdomain,
+      appPort: repoConfig.port,
+      memoryBytes: repoConfig.memoryBytes,
+      nanoCpus: repoConfig.nanoCpus,
+      pidsLimit: repoConfig.pidsLimit,
     });
 
-    const healthUrl = `${basePreviewUrl}/health`;
+    const healthUrl = `${basePreviewUrl}${repoConfig.healthPath}`;
     sink.write('system', 'stdout', `[reapd] Probing health endpoint ${healthUrl}...`);
     try {
-      await pollUntilHealthy(healthUrl, ac.signal, { maxWaitMs: 30_000 });
+      await pollUntilHealthy(healthUrl, ac.signal, { maxWaitMs: repoConfig.healthTimeoutMs });
     } catch (err) {
       // Remove by unique `container.id` (never `container.name`) so an aborting
       // worker can never destroy a newer generation's container on the same PR.
@@ -349,9 +377,12 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
       return;
     }
 
+    const smokeTargetUrl =
+      repoConfig.smokePath === '/' ? basePreviewUrl : `${basePreviewUrl}${repoConfig.smokePath}`;
+
     try {
       smokeResult = await runPlaywrightSmokeCheck({
-        previewUrl: basePreviewUrl,
+        previewUrl: smokeTargetUrl,
         signal: ac.signal,
         onLog: (stream, line) => {
           console.log(`[smoke:${subdomain}] ${redactSecrets(line)}`);

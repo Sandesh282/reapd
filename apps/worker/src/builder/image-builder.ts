@@ -2,17 +2,23 @@
 // Builds a Docker image from a checked-out directory using BuildKit (`DOCKER_BUILDKIT=1`),
 // streaming stdout/stderr lines in real time and aborting immediately if superseded.
 
-import { access, realpath } from 'node:fs/promises';
-import { join, sep } from 'node:path';
+import { access, realpath, stat } from 'node:fs/promises';
+import { isAbsolute, join, sep } from 'node:path';
 import { AbortError } from '@reapd/docker-client';
 import { runProcess } from './run-process.js';
 
+const DEFAULT_BUILD_TIMEOUT_MS = 5 * 60 * 1000;
+
 export interface BuildImageOptions {
-  /** Absolute path to the cloned repository directory */
+  /** Absolute path to the cloned repository root directory */
   contextDir: string;
-  /** Optional relative subdirectory inside contextDir (default: '.') */
+  /** Optional relative subdirectory inside contextDir used as the Docker build context (default: '.') */
   subpath?: string;
-  /** Target image tag, e.g. 'reapd-pr-104:a1b2c3d' */
+  /** Optional explicit Dockerfile path relative to contextDir (e.g. 'docker/Dockerfile.web') */
+  dockerfile?: string;
+  /** Optional hard build timeout in milliseconds (default: 5 minutes) */
+  buildTimeoutMs?: number;
+  /** Target image tag, e.g. 'reapd-pr-104:g1-a1b2c3d' */
   imageTag: string;
   /** Deployment ID applied as an image label for orphan reconciliation */
   deploymentId: string;
@@ -33,14 +39,135 @@ export interface BuildImageResult {
   buildDurationMs: number;
 }
 
+export interface ResolvedBuildTargets {
+  targetDir: string;
+  dockerfilePath: string;
+}
+
+function isStrictlyInsideRepo(resolvedCandidate: string, resolvedRoot: string): boolean {
+  return resolvedCandidate.startsWith(`${resolvedRoot}${sep}`);
+}
+
+/**
+ * Resolves and validates the Docker build context directory and Dockerfile path,
+ * enforcing `realpath` containment within `contextDir` so symlinks or `..` segments
+ * can never escape the cloned repository directory on the worker filesystem.
+ */
+export async function resolveBuildTargets(opts: {
+  contextDir: string;
+  subpath?: string;
+  dockerfile?: string;
+  nodeEnv?: string;
+}): Promise<ResolvedBuildTargets> {
+  const resolvedContext = await realpath(opts.contextDir);
+  if (opts.subpath && isAbsolute(opts.subpath)) {
+    throw new Error(`Invalid subpath "${opts.subpath}": must be a relative path`);
+  }
+  if (opts.dockerfile && isAbsolute(opts.dockerfile)) {
+    throw new Error(`Invalid dockerfile "${opts.dockerfile}": must be a relative path`);
+  }
+  const normalizedSubpath = opts.subpath && opts.subpath !== '.' ? opts.subpath : undefined;
+  const candidateDir = normalizedSubpath
+    ? join(resolvedContext, normalizedSubpath)
+    : resolvedContext;
+
+  let targetDir: string;
+  try {
+    targetDir = await realpath(candidateDir);
+  } catch {
+    throw new Error(
+      `Invalid subpath "${opts.subpath}": target directory does not exist`,
+    );
+  }
+
+  if (
+    targetDir !== resolvedContext &&
+    !isStrictlyInsideRepo(targetDir, resolvedContext)
+  ) {
+    throw new Error(
+      `Invalid subpath "${opts.subpath}": resolves outside repository context directory`,
+    );
+  }
+
+  const targetStat = await stat(targetDir);
+  if (!targetStat.isDirectory()) {
+    throw new Error(
+      `Invalid subpath "${opts.subpath ?? '.'}": target path is not a directory`,
+    );
+  }
+
+  if (opts.dockerfile) {
+    const candidateDockerfile = join(resolvedContext, opts.dockerfile);
+    try {
+      await access(candidateDockerfile);
+    } catch {
+      throw new Error(`No Dockerfile found at "${opts.dockerfile}"`);
+    }
+
+    const resolvedDockerfile = await realpath(candidateDockerfile);
+    if (!isStrictlyInsideRepo(resolvedDockerfile, resolvedContext)) {
+      throw new Error(
+        `Invalid dockerfile "${opts.dockerfile}": resolves outside repository context directory`,
+      );
+    }
+    const dfStat = await stat(resolvedDockerfile);
+    if (!dfStat.isFile()) {
+      throw new Error(`Invalid dockerfile "${opts.dockerfile}": path is not a regular file`);
+    }
+    return { targetDir, dockerfilePath: resolvedDockerfile };
+  }
+
+  let candidateDockerfile = join(targetDir, 'Dockerfile');
+
+  try {
+    await access(candidateDockerfile);
+  } catch {
+    // Dogfooding fallback (non-production): when testing against Sandesh282/reapd
+    // itself without an explicit subpath or dockerfile, build `sample-app/Dockerfile`.
+    const effectiveEnv = opts.nodeEnv ?? process.env['NODE_ENV'];
+    if (!normalizedSubpath && effectiveEnv !== 'production') {
+      const sampleDir = join(resolvedContext, 'sample-app');
+      const sampleDockerfile = join(sampleDir, 'Dockerfile');
+      try {
+        await access(sampleDockerfile);
+        targetDir = await realpath(sampleDir);
+        if (!isStrictlyInsideRepo(targetDir, resolvedContext)) {
+          throw new Error(`Invalid sample-app directory: resolves outside repository context directory`);
+        }
+        candidateDockerfile = sampleDockerfile;
+      } catch (fallbackErr: unknown) {
+        if (
+          fallbackErr instanceof Error &&
+          fallbackErr.message.includes('resolves outside repository')
+        ) {
+          throw fallbackErr;
+        }
+        throw new Error(`No Dockerfile found at ${candidateDockerfile}`);
+      }
+    } else {
+      throw new Error(`No Dockerfile found at ${candidateDockerfile}`);
+    }
+  }
+
+  const resolvedDockerfile = await realpath(candidateDockerfile);
+  if (!isStrictlyInsideRepo(resolvedDockerfile, resolvedContext)) {
+    throw new Error(`Invalid Dockerfile: resolves outside repository context directory`);
+  }
+  const dfStat = await stat(resolvedDockerfile);
+  if (!dfStat.isFile()) {
+    throw new Error(`Invalid Dockerfile: path is not a regular file`);
+  }
+
+  return { targetDir, dockerfilePath: resolvedDockerfile };
+}
+
 /**
  * Invokes `docker build` with BuildKit enabled (`--progress=plain`) against `contextDir`.
  * Rejects with `AbortError` if `signal` aborts mid-build (waits for the subprocess to
  * exit cleanly before throwing so tmp directories are safe to remove).
  *
- * A hard 5-minute build timeout is layered on top of the caller-supplied signal via
- * `AbortSignal.any`. Individual build steps that hang (e.g. `RUN sleep infinity`) will
- * be killed after the deadline rather than blocking the worker indefinitely.
+ * A hard build timeout (default 5 minutes, overridable via `buildTimeoutMs` from clamped
+ * `reapd.json`) is layered on top of the caller-supplied signal via `AbortSignal.any`.
  */
 export async function buildDockerImage(
   opts: BuildImageOptions
@@ -49,50 +176,11 @@ export async function buildDockerImage(
     throw new AbortError('Image build aborted before start');
   }
 
-  const resolvedContext = await realpath(opts.contextDir);
-  const candidateDir = opts.subpath
-    ? join(resolvedContext, opts.subpath)
-    : resolvedContext;
-
-  let targetDir: string;
-  try {
-    targetDir = await realpath(candidateDir);
-  } catch {
-    throw new Error(
-      `Invalid subpath "${opts.subpath}": target directory does not exist`
-    );
-  }
-
-  if (
-    targetDir !== resolvedContext &&
-    !targetDir.startsWith(`${resolvedContext}${sep}`)
-  ) {
-    throw new Error(
-      `Invalid subpath "${opts.subpath}": resolves outside repository context directory`
-    );
-  }
-
-  let dockerfilePath = join(targetDir, 'Dockerfile');
-
-  try {
-    await access(dockerfilePath);
-  } catch {
-    // Dogfooding fallback (non-production): when testing against Sandesh282/reapd
-    // itself without an explicit subpath, build `sample-app/Dockerfile`.
-    if (!opts.subpath && process.env['NODE_ENV'] !== 'production') {
-      const sampleDir = join(resolvedContext, 'sample-app');
-      const sampleDockerfile = join(sampleDir, 'Dockerfile');
-      try {
-        await access(sampleDockerfile);
-        targetDir = await realpath(sampleDir);
-        dockerfilePath = sampleDockerfile;
-      } catch {
-        throw new Error(`No Dockerfile found at ${dockerfilePath}`);
-      }
-    } else {
-      throw new Error(`No Dockerfile found at ${dockerfilePath}`);
-    }
-  }
+  const { targetDir, dockerfilePath } = await resolveBuildTargets({
+    contextDir: opts.contextDir,
+    ...(opts.subpath !== undefined ? { subpath: opts.subpath } : {}),
+    ...(opts.dockerfile !== undefined ? { dockerfile: opts.dockerfile } : {}),
+  });
 
   const startedAt = Date.now();
   const dockerHost =
@@ -107,6 +195,8 @@ export async function buildDockerImage(
   const args = [
     'build',
     '--progress=plain',
+    '--file',
+    dockerfilePath,
     '--tag',
     opts.imageTag,
     '--label',
@@ -117,8 +207,8 @@ export async function buildDockerImage(
     targetDir,
   ];
 
-  // 5-minute hard cap: a stuck RUN step should never block the worker permanently
-  const buildTimeout = AbortSignal.timeout(5 * 60 * 1000);
+  const timeoutMs = opts.buildTimeoutMs ?? DEFAULT_BUILD_TIMEOUT_MS;
+  const buildTimeout = AbortSignal.timeout(timeoutMs);
   const combined = AbortSignal.any([opts.signal, buildTimeout]);
 
   await runProcess({

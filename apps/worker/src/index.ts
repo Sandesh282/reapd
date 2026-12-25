@@ -28,6 +28,7 @@ import { startReconciler } from './reconciler/index.js';
 
 export * from './builder/git-clone.js';
 export * from './builder/image-builder.js';
+export * from './builder/reapd-config.js';
 export * from './isolation-gate.js';
 export * from './jobs/build.js';
 export * from './logs/log-sink.js';

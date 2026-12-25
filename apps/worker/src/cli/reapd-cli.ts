@@ -16,8 +16,10 @@ import {
   listManagedImages,
   pollUntilHealthy,
 } from '@reapd/docker-client';
+import type { ResolvedReapdConfig } from '@reapd/types';
 import { cloneRepoAtSha } from '../builder/git-clone.js';
 import { buildDockerImage } from '../builder/image-builder.js';
+import { loadRepoReapdConfig } from '../builder/reapd-config.js';
 import { runReconcileSweep } from '../reconciler/index.js';
 import { closeDb } from '@reapd/db';
 
@@ -46,8 +48,9 @@ async function runUp(rawArgs: string[]): Promise<void> {
       sha: { type: 'string', default: 'HEAD' },
       pr: { type: 'string' },
       subpath: { type: 'string' },
-      port: { type: 'string', default: '3000' },
-      'health-path': { type: 'string', default: '/health' },
+      dockerfile: { type: 'string' },
+      port: { type: 'string' },
+      'health-path': { type: 'string' },
     },
   });
 
@@ -60,9 +63,20 @@ async function runUp(rawArgs: string[]): Promise<void> {
     throw new Error(`Invalid --pr number: ${values.pr}`);
   }
 
-  const appPort = Number(values.port ?? '3000');
-  if (!Number.isInteger(appPort) || appPort <= 0 || appPort > 65535) {
-    throw new Error(`Invalid --port value: ${values.port}`);
+  if (values.port !== undefined) {
+    const cliPort = Number(values.port);
+    if (!Number.isInteger(cliPort) || cliPort <= 0 || cliPort > 65535) {
+      throw new Error(`Invalid --port value: ${values.port}`);
+    }
+  }
+
+  if (
+    values['health-path'] !== undefined &&
+    (!values['health-path'].startsWith('/') ||
+      values['health-path'].startsWith('//') ||
+      /[\s\\]/.test(values['health-path']))
+  ) {
+    throw new Error(`Invalid --health-path value: ${values['health-path']} (must start with a single '/')`);
   }
 
   const subdomain = `pr-${prNumber}`;
@@ -85,18 +99,37 @@ async function runUp(rawArgs: string[]): Promise<void> {
 
   const shortSha = cloned.resolvedSha.slice(0, 7);
   const imageTag = `reapd-${subdomain}:${shortSha}`;
+  let repoConfig!: ResolvedReapdConfig;
 
   try {
+    const loadedConfig = await loadRepoReapdConfig(cloned.workDir);
+    repoConfig = loadedConfig.config;
+    if (loadedConfig.found) {
+      console.log(
+        `📋 Loaded reapd.json (context=${repoConfig.context}, dockerfile=${repoConfig.dockerfile ?? 'Dockerfile'}, port=${repoConfig.port}, health=${repoConfig.healthPath})`,
+      );
+    }
+    for (const clamped of loadedConfig.clampedFields) {
+      console.warn(`⚠️  Clamped reapd.json ${clamped} to host ceiling`);
+    }
+
+    const effectiveSubpath =
+      values.subpath ?? (repoConfig.context !== '.' ? repoConfig.context : undefined);
+    const effectiveDockerfile =
+      values.dockerfile ?? (values.subpath ? undefined : repoConfig.dockerfile);
+
     console.log(`🔨 Building image ${imageTag} (resolved SHA: ${cloned.resolvedSha}) ...`);
     const buildRes = await buildDockerImage({
       contextDir: cloned.workDir,
       imageTag,
       deploymentId,
       subdomain,
+      buildTimeoutMs: repoConfig.buildTimeoutMs,
       signal: ac.signal,
       onLog: (_stream: 'stdout' | 'stderr', line: string) =>
         console.log(`   [buildkit] ${line}`),
-      ...(values.subpath ? { subpath: values.subpath } : {}),
+      ...(effectiveSubpath ? { subpath: effectiveSubpath } : {}),
+      ...(effectiveDockerfile ? { dockerfile: effectiveDockerfile } : {}),
     });
     console.log(`✅ Built ${buildRes.imageTag} in ${buildRes.buildDurationMs}ms`);
   } finally {
@@ -104,6 +137,9 @@ async function runUp(rawArgs: string[]): Promise<void> {
       console.warn('⚠️  Failed to clean up temp build dir (possible disk leak):', e instanceof Error ? e.message : e);
     });
   }
+
+  const appPort = values.port !== undefined ? Number(values.port) : repoConfig.port;
+  const healthPath = values['health-path'] ?? repoConfig.healthPath;
 
   const docker = createDockerClient();
   // Remove any existing container for the same PR subdomain before starting the new one
@@ -124,14 +160,17 @@ async function runUp(rawArgs: string[]): Promise<void> {
     imageTag,
     subdomain,
     appPort,
+    memoryBytes: repoConfig.memoryBytes,
+    nanoCpus: repoConfig.nanoCpus,
+    pidsLimit: repoConfig.pidsLimit,
   });
 
   const previewUrl = `https://${subdomain}.preview.localhost`;
-  const healthUrl = `${previewUrl}${values['health-path'] ?? '/health'}`;
+  const healthUrl = `${previewUrl}${healthPath}`;
 
   console.log(`⏳ Polling readiness at ${healthUrl} ...`);
   try {
-    await pollUntilHealthy(healthUrl, ac.signal, { maxWaitMs: 30_000 });
+    await pollUntilHealthy(healthUrl, ac.signal, { maxWaitMs: repoConfig.healthTimeoutMs });
   } catch (err) {
     // Roll back the container so we don't leave a dangling, unreachable preview
     console.error(`⚠️  Health-check failed — rolling back container ${container.name} ...`);
@@ -222,7 +261,7 @@ async function runReconcile(): Promise<void> {
 
 function printUsage(): void {
   console.log(`Usage:
-  reapd-cli up        --repo <url-or-path> --pr <number> [--sha <sha>] [--subpath <dir>] [--port <port>] [--health-path <path>]
+  reapd-cli up        --repo <url-or-path> --pr <number> [--sha <sha>] [--subpath <dir>] [--dockerfile <path>] [--port <port>] [--health-path <path>]
   reapd-cli down      --pr <number>
   reapd-cli ls
   reapd-cli reconcile`);
