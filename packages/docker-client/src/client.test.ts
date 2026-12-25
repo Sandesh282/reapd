@@ -128,3 +128,49 @@ test('createPreviewContainer force-removes container if start() throws (e.g. mis
   assert.deepEqual(removedWith, { force: true, v: true });
 });
 
+test('createPreviewContainer applies custom resource overrides with MemorySwap pinned to Memory and rejects invalid floors', async () => {
+  const capturedCalls: Dockerode.ContainerCreateOptions[] = [];
+  const fakeDocker = {
+    createContainer: async (opts: Dockerode.ContainerCreateOptions) => {
+      capturedCalls.push(opts);
+      return {
+        id: 'container-custom',
+        start: async () => {},
+        remove: async () => {},
+      };
+    },
+  } as unknown as Dockerode;
+
+  await createPreviewContainer(fakeDocker, {
+    deploymentId: 'dep-resources',
+    imageTag: 'reapd-pr-104:g1-abcdef0',
+    subdomain: 'pr-104',
+    appPort: 8181,
+    memoryBytes: 1024 * 1024 * 1024,
+    nanoCpus: 1_500_000_000,
+    pidsLimit: 256,
+  });
+
+  assert.equal(capturedCalls.length, 1);
+  const created = capturedCalls[0]!;
+  assert.equal(created.HostConfig?.Memory, 1024 * 1024 * 1024);
+  assert.equal(created.HostConfig?.MemorySwap, 1024 * 1024 * 1024);
+  assert.equal(created.HostConfig?.NanoCpus, 1_500_000_000);
+  assert.equal(created.HostConfig?.PidsLimit, 256);
+  assert.equal(
+    created.Labels?.['traefik.http.services.pr-104.loadbalancer.server.port'],
+    '8181',
+  );
+
+  await assert.rejects(
+    () =>
+      createPreviewContainer(fakeDocker, {
+        deploymentId: 'dep-bad-mem',
+        imageTag: 'reapd-pr-105:g1-abcdef0',
+        subdomain: 'pr-105',
+        memoryBytes: 1024,
+      }),
+    /Invalid memoryBytes/,
+  );
+});
+

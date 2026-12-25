@@ -11,12 +11,15 @@ import { lookup as dnsLookup } from 'node:dns';
 
 /** 512 MB in bytes */
 const MEMORY_LIMIT = 536_870_912;
+const MIN_MEMORY_BYTES = 64 * 1024 * 1024;
 
 /** 0.5 vCPU in nanocpus */
 const NANO_CPU_LIMIT = 500_000_000;
+const MIN_NANO_CPUS = 100_000_000;
 
 /** Max processes/threads per container (prevents fork bombs) */
 const PIDS_LIMIT = 100;
+const MIN_PIDS_LIMIT = 16;
 
 /** Max Docker JSON log file size per container */
 const LOG_MAX_SIZE = '10m';
@@ -29,6 +32,12 @@ export interface CreatePreviewContainerOptions {
   subdomain: string;
   /** Internal port the application listens on (default: 3000) */
   appPort?: number;
+  /** Container memory limit in bytes (default: 512 MB; MemorySwap is pinned equal to disable swap) */
+  memoryBytes?: number;
+  /** Container CPU limit in NanoCPUs, where 1_000_000_000 = 1 vCPU (default: 500_000_000) */
+  nanoCpus?: number;
+  /** Max processes/threads inside container (default: 100) */
+  pidsLimit?: number;
   /** Environment variables to inject */
   env?: Record<string, string>;
   /**
@@ -98,6 +107,20 @@ export async function createPreviewContainer(
   opts: CreatePreviewContainerOptions
 ): Promise<ContainerInfo> {
   const appPort = opts.appPort ?? 3000;
+  const memoryLimit = opts.memoryBytes ?? MEMORY_LIMIT;
+  const nanoCpuLimit = opts.nanoCpus ?? NANO_CPU_LIMIT;
+  const pidsLimit = opts.pidsLimit ?? PIDS_LIMIT;
+
+  if (!Number.isInteger(memoryLimit) || memoryLimit < MIN_MEMORY_BYTES) {
+    throw new Error(`Invalid memoryBytes (${memoryLimit}): must be an integer >= ${MIN_MEMORY_BYTES}`);
+  }
+  if (!Number.isInteger(nanoCpuLimit) || nanoCpuLimit < MIN_NANO_CPUS) {
+    throw new Error(`Invalid nanoCpus (${nanoCpuLimit}): must be an integer >= ${MIN_NANO_CPUS}`);
+  }
+  if (!Number.isInteger(pidsLimit) || pidsLimit < MIN_PIDS_LIMIT) {
+    throw new Error(`Invalid pidsLimit (${pidsLimit}): must be an integer >= ${MIN_PIDS_LIMIT}`);
+  }
+
   const containerName = `reapd-${opts.subdomain}`; // subdomain is the bare label, e.g. "pr-104"
   const traefikRouter = opts.subdomain; // e.g. "pr-104"
 
@@ -125,10 +148,10 @@ export async function createPreviewContainer(
     },
     HostConfig: {
       // ── Resource constraints (PRD v2.2 §7) ────────────────────────────
-      Memory: MEMORY_LIMIT,
-      MemorySwap: MEMORY_LIMIT,    // swap = memory → zero disk thrashing
-      NanoCpus: NANO_CPU_LIMIT,
-      PidsLimit: PIDS_LIMIT,
+      Memory: memoryLimit,
+      MemorySwap: memoryLimit,    // swap = memory → zero disk thrashing
+      NanoCpus: nanoCpuLimit,
+      PidsLimit: pidsLimit,
       // ── Capability & syscall hardening ─────────────────────────────────
       CapDrop: ['ALL'],
       SecurityOpt: ['no-new-privileges:true'],
