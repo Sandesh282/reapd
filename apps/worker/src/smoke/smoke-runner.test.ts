@@ -155,6 +155,20 @@ void test('evaluateSmokeProbe and sanitizeSmokeErrorText redact secrets BEFORE t
   assert.ok(!evaluated.failureMessage?.includes('supersecretpass'));
   assert.match(evaluated.failureMessage ?? '', /Bearer \[REDACTED\]/);
   assert.match(evaluated.failureMessage ?? '', /redis:\/\/:\[REDACTED\]@127\.0\.0\.1:6379/);
+
+  const customSecret = 'custom_repo_secret_xyz987654';
+  const withDynamic = evaluateSmokeProbe(
+    {
+      httpStatus: 200,
+      renderedText: 'ok',
+      hasVisualElement: false,
+      consoleErrors: [`Leaked env: ${customSecret}`],
+      pageErrors: [],
+    },
+    [customSecret],
+  );
+  assert.ok(!withDynamic.failureMessage?.includes(customSecret));
+  assert.match(withDynamic.failureMessage ?? '', /Leaked env: \[REDACTED\]/);
 });
 
 void test('runPlaywrightSmokeCheck records PASSED, FAILED, TIMED_OUT, SKIPPED, and rethrows AbortError on cancel', async () => {

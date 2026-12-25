@@ -248,6 +248,8 @@ Key variables:
 | `REAPD_DASHBOARD_PUBLIC_URL` | Public URL of the dashboard (embedded in PR comments) |
 | `REAPD_SMOKE_REQUIRED` | `true` to fail deployments when smoke check is `SKIPPED` |
 | `REAPD_CHROMIUM_NO_SANDBOX` | `1` to pass `--no-sandbox` when running as root (CI) |
+| `REAPD_ENV_ENCRYPTION_KEY` | 32-byte AES-256-GCM key (64 hex chars) for encrypting per-repo env vars (`npm run env:init`) |
+| `REAPD_ADMIN_TOKEN` | Bearer token gating `PUT/GET/DELETE /api/repositories/:id/env` (`npm run env:init`) |
 
 ### 3. Start the infrastructure
 
