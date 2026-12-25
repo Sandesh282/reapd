@@ -12,6 +12,7 @@ import { Worker, Queue } from 'bullmq';
 import { Redis } from 'ioredis';
 import { db, countDeploymentsByStatus } from '@reapd/db';
 import type { DeploymentStatus } from '@reapd/types';
+import { parseBuildkitHost, parseBuildNetworkMode } from './builder/image-builder.js';
 import { abortAllActiveBuilds, buildJobHandler, type BuildJobPayload } from './jobs/build.js';
 import { startIsolationGate, type IsolationGateHandle } from './isolation-gate.js';
 import { redactSecrets } from './logs/log-sink.js';
@@ -84,6 +85,16 @@ if (isMainModule) {
   if (enableWorker && !redisUrl) {
     console.error('❌ REDIS_URL is not set — run `npm run env:init` to generate local credentials');
     process.exit(1);
+  }
+  if (enableWorker) {
+    try {
+      parseBuildkitHost(process.env);
+      parseBuildNetworkMode(process.env['REAPD_BUILD_NETWORK']);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`❌ Invalid BuildKit isolation configuration: ${msg}`);
+      process.exit(1);
+    }
   }
   const queueName = process.env['REAPD_BUILD_QUEUE'] ?? 'build';
 

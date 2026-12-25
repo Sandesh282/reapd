@@ -89,8 +89,8 @@ elif [[ -n "$EFFECTIVE_KEY_PATH" ]]; then
   fi
 fi
 
-echo "🚀 [prod-up] Starting core infrastructure (socket-proxy, traefik, postgres, redis)..."
-docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d --wait socket-proxy traefik postgres redis
+echo "🚀 [prod-up] Starting core infrastructure (socket-proxy, traefik, postgres, redis, buildkit)..."
+docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d --wait socket-proxy traefik postgres redis buildkit
 
 # Reconcile Postgres role password on kept volumes before starting apps
 bash "$ROOT/infra/scripts/sync-postgres-password.sh"
@@ -120,8 +120,8 @@ elif [[ "$SCHEMA_COUNT" != "8" ]]; then
 fi
 
 echo "🔒 [prod-up] Applying and verifying host network isolation..."
-bash "$ROOT/infra/scripts/apply-network-isolation.sh" --apply
-bash "$ROOT/infra/scripts/apply-network-isolation.sh" --check
+REAPD_REQUIRE_BUILD_NETWORK=1 bash "$ROOT/infra/scripts/apply-network-isolation.sh" --apply
+REAPD_REQUIRE_BUILD_NETWORK=1 bash "$ROOT/infra/scripts/apply-network-isolation.sh" --check
 
 echo "🚀 [prod-up] Starting control-plane and execution-plane services..."
 docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d "$@"
