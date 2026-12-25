@@ -6,9 +6,11 @@ import { access, realpath, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, sep } from 'node:path';
 import { AbortError } from '@reapd/docker-client';
+import { isReservedEnvVarKey } from '@reapd/types';
 import { runProcess } from './run-process.js';
 
 const DEFAULT_BUILD_TIMEOUT_MS = 5 * 60 * 1000;
+const BUILD_ARG_KEY_REGEX = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
 export type BuildNetworkMode = 'default' | 'none';
 
@@ -100,6 +102,7 @@ export function buildDockerArgs(opts: {
   buildNetwork: BuildNetworkMode;
   dockerfilePath: string;
   cacheNamespace?: string;
+  buildArgKeys?: readonly string[];
   imageTag: string;
   deploymentId: string;
   subdomain?: string;
@@ -120,6 +123,11 @@ export function buildDockerArgs(opts: {
     ? ['--build-arg', `BUILDKIT_SYNTAX=${PINNED_BUILDKIT_SYNTAX}`]
     : [];
 
+  const userBuildArgFlags: string[] = [];
+  for (const key of opts.buildArgKeys ?? []) {
+    userBuildArgFlags.push('--build-arg', key);
+  }
+
   const commonFlags = [
     '--progress=plain',
     ...(opts.buildNetwork === 'none' ? ['--network', 'none'] : []),
@@ -127,6 +135,7 @@ export function buildDockerArgs(opts: {
     opts.dockerfilePath,
     ...syntaxArgs,
     ...cacheNsArgs,
+    ...userBuildArgFlags,
     '--tag',
     opts.imageTag,
     '--label',
@@ -274,6 +283,12 @@ export interface BuildImageOptions {
    * Scopes standard `docker/dockerfile` `RUN --mount=type=cache` IDs on the shared BuildKit daemon.
    */
   cacheNamespace?: string;
+  /**
+   * Optional BuildKit build arguments (`ARG`). Passed to `docker build` as `--build-arg <KEY>`
+   * without `=VALUE` on the command line so values are read from the subprocess environment
+   * and never appear in host `ps` process listings.
+   */
+  buildArgs?: Record<string, string>;
   /** Cancellation signal */
   signal: AbortSignal;
   /** Callback invoked for every build log line */
@@ -439,6 +454,16 @@ export async function buildDockerImage(
   const buildNetwork = parseBuildNetworkMode(process.env['REAPD_BUILD_NETWORK']);
   const buildkitHost = parseBuildkitHost(process.env);
 
+  const buildArgKeys: string[] = [];
+  const buildArgEnv: Record<string, string> = {};
+  for (const [key, val] of Object.entries(opts.buildArgs ?? {})) {
+    if (!BUILD_ARG_KEY_REGEX.test(key) || isReservedEnvVarKey(key)) {
+      throw new Error(`Invalid or reserved build argument key "${key}"`);
+    }
+    buildArgKeys.push(key);
+    buildArgEnv[key] = val;
+  }
+
   const timeoutMs = opts.buildTimeoutMs ?? DEFAULT_BUILD_TIMEOUT_MS;
   const buildTimeout = AbortSignal.timeout(timeoutMs);
   const combined = AbortSignal.any([opts.signal, buildTimeout]);
@@ -458,6 +483,7 @@ export async function buildDockerImage(
     buildNetwork,
     dockerfilePath,
     ...(opts.cacheNamespace ? { cacheNamespace: opts.cacheNamespace } : {}),
+    ...(buildArgKeys.length > 0 ? { buildArgKeys } : {}),
     imageTag: opts.imageTag,
     deploymentId: opts.deploymentId,
     ...(opts.subdomain ? { subdomain: opts.subdomain } : {}),
@@ -469,6 +495,7 @@ export async function buildDockerImage(
     args,
     cwd: targetDir,
     env: {
+      ...buildArgEnv,
       DOCKER_BUILDKIT: '1',
       DOCKER_HOST: dockerHost,
     },

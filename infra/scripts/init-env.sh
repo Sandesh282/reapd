@@ -50,6 +50,14 @@ if ! has_real_value REDIS_PASSWORD; then
   set_key REDIS_PASSWORD "$(openssl rand -hex 24)"
   changed=true
 fi
+if ! has_real_value REAPD_ENV_ENCRYPTION_KEY; then
+  set_key REAPD_ENV_ENCRYPTION_KEY "$(openssl rand -hex 32)"
+  changed=true
+fi
+if ! has_real_value REAPD_ADMIN_TOKEN; then
+  set_key REAPD_ADMIN_TOKEN "$(openssl rand -hex 32)"
+  changed=true
+fi
 
 PG_PASS="$(get_key POSTGRES_PASSWORD)"
 REDIS_PASS="$(get_key REDIS_PASSWORD)"

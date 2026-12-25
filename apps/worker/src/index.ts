@@ -10,7 +10,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker, Queue } from 'bullmq';
 import { Redis } from 'ioredis';
-import { db, countDeploymentsByStatus } from '@reapd/db';
+import { db, countDeploymentsByStatus, parseEnvEncryptionKey } from '@reapd/db';
 import {
   parseReapdHostCeilings,
   parseReapdStuckThresholdMinutes,
@@ -96,6 +96,10 @@ if (isMainModule) {
       parseReapdHostCeilings(process.env);
       parseBuildkitHost(process.env);
       parseBuildNetworkMode(process.env['REAPD_BUILD_NETWORK']);
+      const rawEncKey = process.env['REAPD_ENV_ENCRYPTION_KEY']?.trim();
+      if (rawEncKey && !rawEncKey.includes('change-me')) {
+        parseEnvEncryptionKey(rawEncKey);
+      }
     } else if (enableReconciler) {
       parseReapdStuckThresholdMinutes(process.env);
     }

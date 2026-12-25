@@ -16,6 +16,7 @@ import {
   createLogSink,
   type LogRedisClient,
   type LogRedisPipeline,
+  normalizeDynamicSecrets,
   type PipelineExecResult,
   redactSecrets,
   sanitizeAndTruncateLine,
@@ -366,4 +367,40 @@ test('createLogSink handles Redis ready timeout gracefully, includes lastRedisEr
     warnings[1] ?? '',
     /Failed to write end marker \(FAILED\).*remains unavailable.*lastError=NOAUTH.*\(\+1 earlier warning\(s\) suppressed\)/,
   );
+});
+
+void test('normalizeDynamicSecrets and createLogSink.addSecrets scrub custom repo secrets (including regex metachars and boundary splits) before truncation', async () => {
+  const shortIgnored = 'short77';
+  const prefixSecret = 'my_api_secret_12345';
+  const longerSecret = 'my_api_secret_12345_extended';
+  const regexMetaSecret = 'sk$live[prod]*(a+b)?\\token99';
+
+  const normalized = normalizeDynamicSecrets([
+    shortIgnored,
+    prefixSecret,
+    longerSecret,
+    `  ${regexMetaSecret}  `,
+  ]);
+  // Sorted longest-first; short (<8 chars) excluded
+  assert.ok(!normalized.includes(shortIgnored));
+  assert.ok(normalized.indexOf(longerSecret) < normalized.indexOf(prefixSecret));
+
+  // Superset secret is masked cleanly without leaving `_extended` trailing
+  assert.equal(
+    redactSecrets(`key1=${longerSecret} key2=${regexMetaSecret}`, normalized),
+    'key1=[REDACTED] key2=[REDACTED]',
+  );
+
+  // Secret sitting across the 1024-byte truncation boundary is redacted BEFORE slicing
+  const pad = 'a'.repeat(1015);
+  const truncated = sanitizeAndTruncateLine(`${pad}${longerSecret}`, 1024, normalized);
+  assert.ok(!truncated.includes('my_api_secret'));
+
+  const fake = createFakeRedis();
+  const sink = createLogSink({ deploymentId: 'dep-dyn-secrets', redis: fake.client });
+  sink.addSecrets([longerSecret, regexMetaSecret]);
+  sink.write('build', 'stdout', `Echoing ${longerSecret} and ${regexMetaSecret}`);
+  await sink.end('LIVE');
+
+  assert.equal(fake.xadds[0]?.text, 'Echoing [REDACTED] and [REDACTED]');
 });

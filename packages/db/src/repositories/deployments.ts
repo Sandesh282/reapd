@@ -169,6 +169,7 @@ export async function transitionDeploymentStatus(
 export interface DeploymentWithRepo {
   id: string;
   pullRequestId: string;
+  repoId: string;
   commitSha: string;
   generation: number;
   subdomain: string;
@@ -192,6 +193,7 @@ export async function getDeploymentWithRepo(
   const rows = await db.execute<{
     id: string;
     pull_request_id: string;
+    repo_id: string;
     commit_sha: string;
     generation: number;
     subdomain: string;
@@ -211,6 +213,7 @@ export async function getDeploymentWithRepo(
       d.status,
       pr.pr_number,
       pr.branch_name,
+      r.id AS repo_id,
       r.owner,
       r.name,
       r.installation_id
@@ -227,6 +230,7 @@ export async function getDeploymentWithRepo(
   return {
     id: row.id,
     pullRequestId: row.pull_request_id,
+    repoId: row.repo_id,
     commitSha: row.commit_sha.trim(),
     generation: row.generation,
     subdomain: row.subdomain,

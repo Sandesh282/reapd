@@ -253,6 +253,8 @@ Key variables:
 | `REAPD_MAX_PIDS` | Host ceiling for `reapd.json` `resources.pids` (default `512`) |
 | `REAPD_MAX_BUILD_TIMEOUT_SEC` | Host ceiling for `reapd.json` `buildTimeoutSec` (default `900`, must fit inside reconciler stuck window) |
 | `REAPD_MAX_HEALTH_TIMEOUT_SEC` | Host ceiling for `reapd.json` `healthTimeoutSec` (default `120`, must fit inside reconciler stuck window) |
+| `REAPD_ENV_ENCRYPTION_KEY` | 32-byte AES-256-GCM key (64 hex chars) for encrypting per-repo env vars (`npm run env:init`) |
+| `REAPD_ADMIN_TOKEN` | Bearer token gating `PUT/GET/DELETE /api/repositories/:id/env` (`npm run env:init`) |
 
 ### Per-Repository Manifest (`reapd.json`)
 
