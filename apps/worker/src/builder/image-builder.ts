@@ -5,7 +5,10 @@
 import { access, realpath } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import { AbortError } from '@reapd/docker-client';
+import { isReservedEnvVarKey } from '@reapd/types';
 import { runProcess } from './run-process.js';
+
+const BUILD_ARG_KEY_REGEX = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
 export interface BuildImageOptions {
   /** Absolute path to the cloned repository directory */
@@ -22,6 +25,12 @@ export interface BuildImageOptions {
    * has been removed.
    */
   subdomain?: string;
+  /**
+   * Optional BuildKit build arguments (`ARG`). Passed to `docker build` as `--build-arg <KEY>`
+   * without `=VALUE` on the command line so values are read from the subprocess environment
+   * and never appear in host `ps` process listings.
+   */
+  buildArgs?: Record<string, string>;
   /** Cancellation signal */
   signal: AbortSignal;
   /** Callback invoked for every build log line */
@@ -99,6 +108,16 @@ export async function buildDockerImage(
     process.env['DOCKER_HOST'] ??
     `tcp://${process.env['DOCKER_PROXY_HOST'] ?? '127.0.0.1'}:${process.env['DOCKER_PROXY_PORT'] ?? '2375'}`;
 
+  const buildArgFlags: string[] = [];
+  const buildArgEnv: Record<string, string> = {};
+  for (const [key, val] of Object.entries(opts.buildArgs ?? {})) {
+    if (!BUILD_ARG_KEY_REGEX.test(key) || isReservedEnvVarKey(key)) {
+      throw new Error(`Invalid or reserved build argument key "${key}"`);
+    }
+    buildArgFlags.push('--build-arg', key);
+    buildArgEnv[key] = val;
+  }
+
   // We shell out to the `docker` CLI rather than going through dockerode because
   // dockerode has no native BuildKit support — it speaks the old Image Build API
   // which doesn't support cache mounts, multi-stage progress, or the /grpc control
@@ -114,6 +133,7 @@ export async function buildDockerImage(
     '--label',
     `reapd.deployment_id=${opts.deploymentId}`,
     ...(opts.subdomain ? ['--label', `reapd.subdomain=${opts.subdomain}`] : []),
+    ...buildArgFlags,
     targetDir,
   ];
 
@@ -126,6 +146,7 @@ export async function buildDockerImage(
     args,
     cwd: targetDir,
     env: {
+      ...buildArgEnv,
       DOCKER_BUILDKIT: '1',
       DOCKER_HOST: dockerHost,
     },

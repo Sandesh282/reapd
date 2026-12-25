@@ -152,10 +152,10 @@ jobs:
             exit 1
           fi
 
-      - name: Verify all Drizzle schema tables match 0001_initial_schema.sql
+      - name: Verify all Drizzle schema tables match SQL migrations
         run: |
-          for tbl in repositories pull_requests deployments deployment_events test_runs webhook_deliveries; do
-            grep -q "CREATE TABLE $tbl" packages/db/src/migrations/0001_initial_schema.sql
+          for tbl in repositories pull_requests deployments deployment_events test_runs webhook_deliveries repository_env_vars; do
+            grep -qE "CREATE TABLE (IF NOT EXISTS )?$tbl" packages/db/src/migrations/*.sql
             grep -q "'$tbl'" packages/db/src/schema.ts
           done
 

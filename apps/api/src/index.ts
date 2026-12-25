@@ -21,6 +21,7 @@ import {
   deleteRepositoriesByInstallationId,
   deleteRepositoryByGithubId,
   findRepositoryByGithubId,
+  parseEnvEncryptionKey,
   upsertRepository,
   ingestPullRequestWebhook,
 } from '@reapd/db';
@@ -29,6 +30,7 @@ import {
   type VerifiedPrWebhook,
 } from '@reapd/types';
 import { registerDeploymentRoutes, type DeploymentRoutesDeps } from './routes/deployments.js';
+import { registerEnvVarRoutes, type EnvVarRoutesDeps } from './routes/env-vars.js';
 import {
   deploymentsTotal,
   registry as metricsRegistry,
@@ -37,6 +39,7 @@ import {
 } from './metrics.js';
 
 export * from './routes/deployments.js';
+export * from './routes/env-vars.js';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -49,6 +52,7 @@ export interface BuildAppOptions {
   publishCancel?: (deploymentId: string) => Promise<void>;
   enqueueBuildJob?: (deploymentId: string) => Promise<void>;
   deploymentRoutesDeps?: DeploymentRoutesDeps;
+  envVarRoutesDeps?: EnvVarRoutesDeps;
 }
 
 /**
@@ -105,7 +109,7 @@ export async function buildApp(opts?: BuildAppOptions): Promise<FastifyInstance>
       }
       cb(null, false);
     },
-    methods: ['GET', 'POST', 'OPTIONS'],
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
   });
 
   /**
@@ -159,6 +163,8 @@ export async function buildApp(opts?: BuildAppOptions): Promise<FastifyInstance>
     allowedCorsOrigins: allowedOriginsSet,
     ...opts?.deploymentRoutesDeps,
   });
+
+  await registerEnvVarRoutes(app, opts?.envVarRoutesDeps);
 
   app.post('/webhooks/github', async (req, reply) => {
     // ── Step 1: Extract and validate required headers ─────────────────────────
@@ -427,6 +433,17 @@ if (checkIsMainModule()) {
 
   if (!WEBHOOK_SECRET) {
     console.warn('⚠️  GITHUB_WEBHOOK_SECRET is not set — all webhooks will fail HMAC verification');
+  }
+
+  const rawEncKey = process.env['REAPD_ENV_ENCRYPTION_KEY']?.trim();
+  if (rawEncKey && !rawEncKey.includes('change-me')) {
+    try {
+      parseEnvEncryptionKey(rawEncKey);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`❌ ${msg}`);
+      process.exit(1);
+    }
   }
 
   const redis = new Redis(REDIS_URL, {

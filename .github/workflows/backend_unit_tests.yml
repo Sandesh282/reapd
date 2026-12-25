@@ -33,9 +33,12 @@ jobs:
       - name: Check required unit & integration test suites exist
         run: |
           REQUIRED_TESTS=(
+            "packages/types/src/schemas/env-vars.test.ts"
             "packages/docker-client/src/client.test.ts"
             "packages/docker-client/src/log-demux.test.ts"
+            "packages/db/src/crypto/env-crypto.test.ts"
             "packages/db/src/repositories/deployments.test.ts"
+            "packages/db/src/repositories/env-vars.test.ts"
             "apps/worker/src/builder/git-clone.test.ts"
             "apps/worker/src/isolation-gate.test.ts"
             "apps/worker/src/logs/log-sink.test.ts"
@@ -43,6 +46,7 @@ jobs:
             "apps/worker/src/smoke/smoke-runner.test.ts"
             "apps/worker/src/github/pr-comment.test.ts"
             "apps/api/src/routes/deployments.test.ts"
+            "apps/api/src/routes/env-vars.test.ts"
           )
           for f in "${REQUIRED_TESTS[@]}"; do
             if [[ ! -f "$f" ]]; then
@@ -50,6 +54,21 @@ jobs:
               exit 1
             fi
           done
+
+  types_unit_tests:
+    name: Unit tests (@reapd/types)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 50
+
+      - name: Set up Node & dependencies
+        uses: ./.github/actions/setup-node-and-deps
+
+      - name: Run @reapd/types unit tests
+        run: npm run test --workspace @reapd/types
 
   docker_client_unit_tests:
     name: Unit tests (@reapd/docker-client)
@@ -127,8 +146,11 @@ jobs:
       - name: Set up Node & dependencies
         uses: ./.github/actions/setup-node-and-deps
 
-      - name: Apply PostgreSQL 17 schema migration
-        run: PGPASSWORD=reapd_dev_password psql -h localhost -U reapd -d reapd -f packages/db/src/migrations/0001_initial_schema.sql
+      - name: Apply PostgreSQL 17 schema migrations
+        run: |
+          for f in packages/db/src/migrations/*.sql; do
+            PGPASSWORD=reapd_dev_password psql -v ON_ERROR_STOP=1 -h localhost -U reapd -d reapd -f "$f"
+          done
 
       - name: Run @reapd/db integration tests
         run: npm run test --workspace @reapd/db
@@ -137,6 +159,7 @@ jobs:
     name: Check that all backend unit tests pass
     needs:
       - verify_associated_test_files
+      - types_unit_tests
       - docker_client_unit_tests
       - worker_unit_tests
       - api_unit_tests

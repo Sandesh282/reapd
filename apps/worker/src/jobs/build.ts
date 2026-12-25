@@ -10,8 +10,10 @@ import { Redis } from 'ioredis';
 import {
   db,
   DeploymentNotFoundError,
+  getDecryptedRepositoryEnvVars,
   getDeploymentWithRepo,
   getPullRequestStickyCommentState,
+  parseEnvEncryptionKey,
   setPullRequestStickyCommentId,
   transitionDeploymentStatus,
   upsertTestRun,
@@ -32,7 +34,12 @@ import { buildDockerImage } from '../builder/image-builder.js';
 import { getInstallationToken } from '../github/auth.js';
 import { upsertPrComment } from '../github/pr-comment.js';
 import { assertIsolationVerified } from '../isolation-gate.js';
-import { createLogSink, type LogSink, redactSecrets } from '../logs/log-sink.js';
+import {
+  createLogSink,
+  type LogSink,
+  normalizeDynamicSecrets,
+  redactSecrets,
+} from '../logs/log-sink.js';
 import {
   buildDurationSeconds,
   deploymentsTotal,
@@ -137,6 +144,7 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
   let deployment: DeploymentWithRepo | null = null;
   let buildDurationMs: number | null = null;
   let smokeResult: SmokeTestRunSummary | null = null;
+  let secretValues: string[] = [];
 
   try {
     // ── Subscribe to cancel channel BEFORE reading state or starting work ────
@@ -195,6 +203,42 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
     // Defense-in-depth: fail closed if a job was already in flight when host firewall isolation dropped.
     assertIsolationVerified();
 
+    const repoEnvVars = await getDecryptedRepositoryEnvVars(db, {
+      repoId: deployment.repoId,
+      resolveEncryptionKey: () => parseEnvEncryptionKey(process.env['REAPD_ENV_ENCRYPTION_KEY']),
+    });
+    secretValues = normalizeDynamicSecrets(repoEnvVars.map((v) => v.value));
+    if (secretValues.length > 0) {
+      sink.addSecrets(secretValues);
+    }
+
+    const buildArgs: Record<string, string> = {};
+    const containerEnv: Record<string, string> = {};
+    for (const item of repoEnvVars) {
+      containerEnv[item.key] = item.value;
+      if (item.isBuildArg) {
+        buildArgs[item.key] = item.value;
+      }
+    }
+    // Platform metadata is applied last (and REAPD_* keys are reserved against user overrides)
+    Object.assign(containerEnv, {
+      REAPD_PREVIEW: 'true',
+      REAPD_DEPLOYMENT_ID: deploymentId,
+      REAPD_PR_NUMBER: String(deployment.prNumber),
+      REAPD_COMMIT_SHA: commitSha,
+      REAPD_SUBDOMAIN: subdomain,
+      REAPD_PREVIEW_URL: basePreviewUrl,
+    });
+
+    if (repoEnvVars.length > 0) {
+      const buildArgCount = Object.keys(buildArgs).length;
+      sink.write(
+        'system',
+        'stdout',
+        `[reapd] Loaded ${repoEnvVars.length} repository env var(s) (${buildArgCount} build arg(s))`,
+      );
+    }
+
     const authToken = repoUrl.startsWith('https://github.com/')
       ? await getInstallationToken({
           installationId,
@@ -211,7 +255,7 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
       ...(authToken ? { authToken } : {}),
       signal: ac.signal,
       onLog: (stream, line) => {
-        console.log(`[git:${subdomain}] ${redactSecrets(line)}`);
+        console.log(`[git:${subdomain}] ${redactSecrets(line, secretValues)}`);
         sink?.write('git', stream, line);
       },
     });
@@ -223,12 +267,13 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
       const built = await buildDockerImage({
         contextDir: cloned.workDir,
         ...(job.data.subpath ? { subpath: job.data.subpath } : {}),
+        ...(Object.keys(buildArgs).length > 0 ? { buildArgs } : {}),
         imageTag,
         deploymentId,
         subdomain,
         signal: ac.signal,
         onLog: (stream, line) => {
-          console.log(`[build:${subdomain}] ${redactSecrets(line)}`);
+          console.log(`[build:${subdomain}] ${redactSecrets(line, secretValues)}`);
           sink?.write('build', stream, line);
         },
       });
@@ -321,6 +366,7 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
       deploymentId,
       imageTag,
       subdomain,
+      env: containerEnv,
     });
 
     const healthUrl = `${basePreviewUrl}/health`;
@@ -353,8 +399,9 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
       smokeResult = await runPlaywrightSmokeCheck({
         previewUrl: basePreviewUrl,
         signal: ac.signal,
+        ...(secretValues.length > 0 ? { extraSecrets: secretValues } : {}),
         onLog: (stream, line) => {
-          console.log(`[smoke:${subdomain}] ${redactSecrets(line)}`);
+          console.log(`[smoke:${subdomain}] ${redactSecrets(line, secretValues)}`);
           sink?.write('system', stream, line);
         },
       });
@@ -450,7 +497,7 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
     }
 
     const rawReason = err instanceof Error ? err.message : String(err);
-    const reason = redactSecrets(rawReason).slice(0, 512);
+    const reason = redactSecrets(rawReason, secretValues).slice(0, 512);
     finalBuildStatus = 'FAILED';
     if (sink) {
       sink.write('system', 'stderr', `[reapd] Build failed: ${reason}`);
