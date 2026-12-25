@@ -38,6 +38,13 @@ IMAGE_TAG="reapd-pr-701:g1-phase7a"
 API_PROD_IMAGE="reapd-api:phase7-smoke"
 WORKER_PROD_IMAGE="reapd-worker:phase7-smoke"
 TMP_APP_DIR=""
+TMP_BUILD_PROBE_DIR=""
+TMP_BK_SOCK_DIR=""
+BUILDKIT_SMOKE_CTR="reapd-buildkit-smoke"
+BUILDKIT_SMOKE_BUILDER="reapd-phase7-buildkit"
+BUILD_SMOKE_NET="reapd-build-net"
+BUILD_NET_CREATED="0"
+BUILD_PROBE_IMAGE="reapd-phase7-build-probe:smoke"
 HOST_PROBE_PID=""
 HOST_PROBE_PORT_FILE=""
 
@@ -49,12 +56,19 @@ cleanup() {
   if [[ -n "$HOST_PROBE_PORT_FILE" && -f "$HOST_PROBE_PORT_FILE" ]]; then
     rm -f "$HOST_PROBE_PORT_FILE"
   fi
+  docker buildx rm -f "$BUILDKIT_SMOKE_BUILDER" >/dev/null 2>&1 || true
+  docker rm -f -v "$BUILDKIT_SMOKE_CTR" >/dev/null 2>&1 || true
   bash "$ROOT/infra/scripts/apply-network-isolation.sh" --remove >/dev/null 2>&1 || true
-  docker rm -f -v "$PR1_CONTAINER" "$PR2_CONTAINER" >/dev/null 2>&1 || true
-  docker rmi -f "$IMAGE_TAG" "$API_PROD_IMAGE" "$WORKER_PROD_IMAGE" >/dev/null 2>&1 || true
-  if [[ -n "$TMP_APP_DIR" && -d "$TMP_APP_DIR" ]]; then
-    rm -rf "$TMP_APP_DIR"
+  if [[ "$BUILD_NET_CREATED" == "1" ]]; then
+    docker network rm "$BUILD_SMOKE_NET" >/dev/null 2>&1 || true
   fi
+  docker rm -f -v "$PR1_CONTAINER" "$PR2_CONTAINER" >/dev/null 2>&1 || true
+  docker rmi -f "$IMAGE_TAG" "$BUILD_PROBE_IMAGE" "$API_PROD_IMAGE" "$WORKER_PROD_IMAGE" >/dev/null 2>&1 || true
+  for d in "$TMP_APP_DIR" "$TMP_BUILD_PROBE_DIR" "$TMP_BK_SOCK_DIR"; do
+    if [[ -n "$d" && -d "$d" ]]; then
+      rm -rf "$d"
+    fi
+  done
 }
 trap cleanup EXIT
 
@@ -67,7 +81,7 @@ const fs = require('node:fs');
 const cfg = JSON.parse(process.argv[2]);
 const rawCompose = fs.readFileSync('infra/docker-compose.prod.yml', 'utf8');
 
-for (const internalSvc of ['postgres', 'redis', 'socket-proxy']) {
+for (const internalSvc of ['postgres', 'redis', 'socket-proxy', 'buildkit']) {
   const svc = cfg.services?.[internalSvc];
   assert.ok(svc, `Expected service ${internalSvc} in docker-compose.prod.yml`);
   const ports = svc.ports ?? [];
@@ -77,6 +91,42 @@ for (const internalSvc of ['postgres', 'redis', 'socket-proxy']) {
     `Expected ${internalSvc} to publish 0 host ports in docker-compose.prod.yml, found ${JSON.stringify(ports)}`
   );
 }
+
+const BUILDKIT_IMAGE_REF =
+  'moby/buildkit:v0.35.2-rootless@sha256:0d706fe3ed5604c894881c3c2b15a15f786f90520c3e40d3954b93c03db52585';
+assert.equal(
+  cfg.services?.buildkit?.image,
+  BUILDKIT_IMAGE_REF,
+  `Expected buildkit to use digest-pinned ${BUILDKIT_IMAGE_REF}`
+);
+const buildkitNets = Object.keys(cfg.services?.buildkit?.networks ?? {});
+assert.deepEqual(
+  buildkitNets,
+  ['build-net'],
+  `Expected buildkit to attach ONLY to build-net, found ${JSON.stringify(buildkitNets)}`
+);
+assert.notEqual(
+  cfg.services?.buildkit?.privileged,
+  true,
+  'Expected rootless buildkit to run without privileged: true'
+);
+const buildkitSecOpts = cfg.services?.buildkit?.security_opt ?? [];
+for (const reqOpt of ['seccomp=unconfined', 'systempaths=unconfined', 'apparmor=reapd-buildkit']) {
+  assert.ok(
+    buildkitSecOpts.includes(reqOpt),
+    `Expected buildkit security_opt to include ${reqOpt}, got ${JSON.stringify(buildkitSecOpts)}`
+  );
+}
+const buildkitCmd = cfg.services?.buildkit?.command ?? [];
+assert.ok(
+  !buildkitCmd.some((arg) => String(arg).includes('oci-worker-no-process-sandbox')),
+  `Expected buildkit command to never pass --oci-worker-no-process-sandbox, got ${JSON.stringify(buildkitCmd)}`
+);
+assert.equal(
+  cfg.services?.worker?.environment?.REAPD_BUILDKIT_HOST,
+  'unix:///run/buildkit/buildkitd.sock',
+  'Expected worker to target isolated buildkit over unix:///run/buildkit/buildkitd.sock'
+);
 
 // Verify Postgres mounts 0001_initial_schema.sql into /docker-entrypoint-initdb.d and Redis persists AOF to redis_data
 const pgVolumes = cfg.services?.postgres?.volumes ?? [];
@@ -375,9 +425,42 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     exit 1
   fi
 
-  # Prove both targets ARE reachable before isolation so the post-isolation assertions aren't vacuous
+  # Ensure isolated build network exists before applying firewall rules (mandatory in apply-network-isolation.sh)
+  if ! docker network inspect "$BUILD_SMOKE_NET" >/dev/null 2>&1; then
+    docker network create --driver bridge -o com.docker.network.bridge.name=br-reapd-build --subnet 172.31.0.0/24 --gateway 172.31.0.1 "$BUILD_SMOKE_NET" >/dev/null
+    BUILD_NET_CREATED="1"
+  fi
+  BUILD_GW_IP="$(docker network inspect "$BUILD_SMOKE_NET" --format '{{(index .IPAM.Config 0).Gateway}}')"
+  if [[ -z "$BUILD_GW_IP" ]]; then
+    echo "❌ FAIL: could not determine gateway IP for $BUILD_SMOKE_NET"
+    exit 1
+  fi
+
+  # Prove targets ARE reachable before isolation so post-isolation assertions are non-vacuous:
+  # 1. Preview baselines (on reapd-preview-edge)
   assert_reachable_from_preview "sibling preview container ($PR2_CONTAINER)" "$PR2_IP" 3000
   assert_reachable_from_preview "host gateway listener" "$EDGE_GW_IP" "$HOST_PROBE_PORT"
+  # 2. Build baselines: confirm postgres & socket-proxy listeners are up on reapd-control-internal,
+  #    and confirm the br-reapd-build host gateway listener is reachable from reapd-build-net before --apply.
+  docker run --rm --network reapd-control-internal node:22-alpine node -e "
+    const net = require('node:net');
+    const targets = [['postgres', '$PG_CTRL_IP', 5432], ['socket-proxy', '$SP_CTRL_IP', 2375]];
+    Promise.all(targets.map(([name, host, port]) => new Promise((resolve, reject) => {
+      const s = net.connect({ host, port, timeout: 1500 });
+      s.on('connect', () => { s.destroy(); resolve(); });
+      s.on('timeout', () => { s.destroy(); reject(new Error(name + ' timed out from control-internal')); });
+      s.on('error', (e) => reject(new Error(name + ' error from control-internal: ' + (e.code || e.message || String(e)))));
+    }))).catch((e) => { console.error(e.message); process.exit(1); });
+  "
+  echo "   🔓 Pre-isolation baseline confirmed listeners up on control-internal: postgres ($PG_CTRL_IP:5432), socket-proxy ($SP_CTRL_IP:2375)"
+  docker run --rm --network "$BUILD_SMOKE_NET" node:22-alpine node -e "
+    const net = require('node:net');
+    const s = net.connect({ host: '$BUILD_GW_IP', port: $HOST_PROBE_PORT, timeout: 1500 });
+    s.on('connect', () => { s.destroy(); process.exit(0); });
+    s.on('timeout', () => { s.destroy(); console.error('build host-gateway ($BUILD_GW_IP:$HOST_PROBE_PORT) timed out before --apply'); process.exit(1); });
+    s.on('error', (e) => { console.error('build host-gateway ($BUILD_GW_IP:$HOST_PROBE_PORT) error before --apply: ' + (e.code || e.message || String(e))); process.exit(1); });
+  "
+  echo "   🔓 Pre-isolation baseline confirmed reachable from $BUILD_SMOKE_NET: host gateway ($BUILD_GW_IP:$HOST_PROBE_PORT)"
 fi
 
 bash "$ROOT/infra/scripts/apply-network-isolation.sh" --apply
@@ -443,6 +526,150 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     exit 1
   fi
   echo "   🔒 Verified /run/reapd/isolation-ok marker lifecycle, --revoke behavior, and DOCKER-USER tamper detection"
+
+  # 5f. BuildKit build-time RUN isolation + Ubuntu 24.04 AppArmor userns proof (Issue #36)
+  echo "🧱 Verifying Ubuntu 24.04 AppArmor userns profile and BuildKit build-time RUN isolation on $BUILD_SMOKE_NET..."
+  BUILDKIT_IMAGE="moby/buildkit:v0.35.2-rootless@sha256:0d706fe3ed5604c894881c3c2b15a15f786f90520c3e40d3954b93c03db52585"
+
+  # Explicitly enforce host-wide unprivileged userns restriction (do NOT assume it is set)
+  sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=1
+  if [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" != "1" ]]; then
+    echo "❌ FAIL: could not enforce kernel.apparmor_restrict_unprivileged_userns=1"
+    exit 1
+  fi
+
+  # Proof 1: Without the named `reapd-buildkit` AppArmor profile (using Docker's default AppArmor profile),
+  # rootless BuildKit MUST fail to start while `apparmor_restrict_unprivileged_userns=1`.
+  TMP_BK_SOCK_DIR="$(mktemp -d /tmp/reapd-phase7-bk-sock-XXXXXX)"
+  chmod 0777 "$TMP_BK_SOCK_DIR"
+  docker rm -f -v "$BUILDKIT_SMOKE_CTR" >/dev/null 2>&1 || true
+  if docker run --rm \
+    --name "${BUILDKIT_SMOKE_CTR}-denied" \
+    --network "$BUILD_SMOKE_NET" \
+    --security-opt seccomp=unconfined \
+    --security-opt systempaths=unconfined \
+    "$BUILDKIT_IMAGE" --version >/dev/null 2>&1; then
+    echo "❌ FAIL: expected rootless BuildKit to fail without the reapd-buildkit AppArmor profile when apparmor_restrict_unprivileged_userns=1"
+    exit 1
+  fi
+  echo "   🔒 Confirmed rootless BuildKit is blocked without the reapd-buildkit AppArmor profile (apparmor_restrict_unprivileged_userns=1)"
+
+  # Proof 2: Load the named `reapd-buildkit` AppArmor profile (keeping userns restriction = 1)
+  # and prove rootless BuildKit starts cleanly under `--security-opt apparmor=reapd-buildkit`.
+  bash "$ROOT/infra/scripts/load-buildkit-apparmor.sh" --apply
+  bash "$ROOT/infra/scripts/load-buildkit-apparmor.sh" --check
+  if [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" != "1" ]]; then
+    echo "❌ FAIL: kernel.apparmor_restrict_unprivileged_userns is no longer 1 after loading profile"
+    exit 1
+  fi
+
+  docker run -d \
+    --name "$BUILDKIT_SMOKE_CTR" \
+    --network "$BUILD_SMOKE_NET" \
+    --security-opt seccomp=unconfined \
+    --security-opt systempaths=unconfined \
+    --security-opt apparmor=reapd-buildkit \
+    --memory 1024m \
+    --memory-swap 1024m \
+    --pids-limit 256 \
+    -v "$ROOT/infra/buildkit/buildkitd.toml:/etc/buildkit/buildkitd.toml:ro" \
+    -v "$TMP_BK_SOCK_DIR:/run/user/1000/buildkit" \
+    "$BUILDKIT_IMAGE" \
+    --config /etc/buildkit/buildkitd.toml >/dev/null
+
+  for _ in {1..30}; do
+    if [[ -S "$TMP_BK_SOCK_DIR/buildkitd.sock" ]]; then
+      break
+    fi
+    sleep 0.5
+  done
+  if [[ ! -S "$TMP_BK_SOCK_DIR/buildkitd.sock" ]]; then
+    echo "❌ FAIL: isolated buildkitd socket did not appear at $TMP_BK_SOCK_DIR/buildkitd.sock under apparmor=reapd-buildkit"
+    docker logs "$BUILDKIT_SMOKE_CTR" || true
+    exit 1
+  fi
+  echo "   ✅ Confirmed rootless BuildKit started cleanly under apparmor=reapd-buildkit with apparmor_restrict_unprivileged_userns=1"
+
+  docker buildx rm -f "$BUILDKIT_SMOKE_BUILDER" >/dev/null 2>&1 || true
+  docker buildx create --driver remote --name "$BUILDKIT_SMOKE_BUILDER" "unix://$TMP_BK_SOCK_DIR/buildkitd.sock" >/dev/null
+
+  # Helper to read the exact packet counter on a `br-reapd-build` DROP rule in REAPD-EDGE-FWD
+  build_drop_pkts() {
+    local dst_cidr="$1"
+    sudo iptables -w 10 -L REAPD-EDGE-FWD -vnx \
+      | awk -v iface="br-reapd-build" -v dst="$dst_cidr" '$3 == "DROP" && $6 == iface && $9 == dst { sum += $1 } END { print sum + 0 }'
+  }
+
+  # Determine which private CIDR covers PG_CTRL_IP so we assert the exact DROP rule counter increments
+  PG_PRIVATE_CIDR="172.16.0.0/12"
+  case "$PG_CTRL_IP" in
+    10.*) PG_PRIVATE_CIDR="10.0.0.0/8" ;;
+    192.168.*) PG_PRIVATE_CIDR="192.168.0.0/16" ;;
+  esac
+
+  META_PKTS_BEFORE="$(build_drop_pkts 169.254.0.0/16)"
+  PRIV_PKTS_BEFORE="$(build_drop_pkts "$PG_PRIVATE_CIDR")"
+
+  TMP_BUILD_PROBE_DIR="$(mktemp -d /tmp/reapd-phase7-build-probe-XXXXXX)"
+  cat >"$TMP_BUILD_PROBE_DIR/Dockerfile" <<EOF
+FROM node:22-alpine
+RUN node -e ' \
+  const net = require("node:net"); \
+  const targets = [ \
+    ["postgres", "$PG_CTRL_IP", 5432], \
+    ["socket-proxy", "$SP_CTRL_IP", 2375], \
+    ["host-gateway", "$BUILD_GW_IP", $HOST_PROBE_PORT], \
+    ["metadata", "169.254.169.254", 80] \
+  ]; \
+  (async () => { \
+    await Promise.all(targets.map(([name, host, port]) => new Promise((resolve, reject) => { \
+      const s = net.connect({ host, port, timeout: 1500 }); \
+      s.on("connect", () => { s.destroy(); reject(new Error("BREACH: build RUN reached " + name + " (" + host + ":" + port + ")")); }); \
+      s.on("timeout", () => { s.destroy(); resolve(); }); \
+      s.on("error", () => { resolve(); }); \
+    }))); \
+    const res = await fetch("https://registry.npmjs.org/-/ping", { signal: AbortSignal.timeout(10000) }); \
+    if (!res.ok) throw new Error("Expected public registry HTTPS fetch to succeed, got HTTP " + res.status); \
+    console.log("BUILD_ISOLATION_AND_PUBLIC_EGRESS_OK"); \
+  })().catch((e) => { console.error(e.message); process.exit(1); });'
+EOF
+
+  docker buildx build \
+    --builder "$BUILDKIT_SMOKE_BUILDER" \
+    --build-arg BUILDKIT_CACHE_MOUNT_NS=Sandesh282/reapd \
+    --progress=plain \
+    --no-cache \
+    --load \
+    --tag "$BUILD_PROBE_IMAGE" \
+    "$TMP_BUILD_PROBE_DIR"
+
+  META_PKTS_AFTER="$(build_drop_pkts 169.254.0.0/16)"
+  PRIV_PKTS_AFTER="$(build_drop_pkts "$PG_PRIVATE_CIDR")"
+  if [[ "$META_PKTS_AFTER" -le "$META_PKTS_BEFORE" ]]; then
+    echo "❌ FAIL: expected br-reapd-build DROP counter for 169.254.0.0/16 to increase (before=$META_PKTS_BEFORE, after=$META_PKTS_AFTER)"
+    exit 1
+  fi
+  if [[ "$PRIV_PKTS_AFTER" -le "$PRIV_PKTS_BEFORE" ]]; then
+    echo "❌ FAIL: expected br-reapd-build DROP counter for $PG_PRIVATE_CIDR to increase (before=$PRIV_PKTS_BEFORE, after=$PRIV_PKTS_AFTER)"
+    exit 1
+  fi
+  echo "   🛡️  DROP counters increased on br-reapd-build: 169.254.0.0/16 ($META_PKTS_BEFORE -> $META_PKTS_AFTER), $PG_PRIVATE_CIDR ($PRIV_PKTS_BEFORE -> $PRIV_PKTS_AFTER)"
+
+  # Also verify offline --network=none build mode succeeds on self-contained Dockerfile
+  cat >"$TMP_BUILD_PROBE_DIR/Dockerfile.offline" <<'EOF'
+FROM node:22-alpine
+RUN node -e 'console.log("OFFLINE_BUILD_OK")'
+EOF
+  docker buildx build \
+    --builder "$BUILDKIT_SMOKE_BUILDER" \
+    --progress=plain \
+    --no-cache \
+    --network none \
+    --file "$TMP_BUILD_PROBE_DIR/Dockerfile.offline" \
+    --load \
+    --tag "$BUILD_PROBE_IMAGE" \
+    "$TMP_BUILD_PROBE_DIR"
+  echo "✅ Verified BuildKit build-time RUN isolation (AppArmor userns proof + DROP counters + public registry HTTPS + --network=none)"
 fi
 
 echo "✅ PASS: Phase 7a verification gate complete (prod Dockerfiles + compose + gVisor runsc + DOCKER-USER network isolation)"

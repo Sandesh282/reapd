@@ -223,6 +223,7 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
       const built = await buildDockerImage({
         contextDir: cloned.workDir,
         ...(job.data.subpath ? { subpath: job.data.subpath } : {}),
+        cacheNamespace: `${owner}/${name}`,
         imageTag,
         deploymentId,
         subdomain,

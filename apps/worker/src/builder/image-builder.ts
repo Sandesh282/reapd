@@ -7,6 +7,163 @@ import { join, sep } from 'node:path';
 import { AbortError } from '@reapd/docker-client';
 import { runProcess } from './run-process.js';
 
+export type BuildNetworkMode = 'default' | 'none';
+
+const VALID_BUILDKIT_HOST_PATTERN =
+  /^(unix:\/\/\/[a-zA-Z0-9._/@-]+|tcp:\/\/[a-zA-Z0-9._-]+:\d{1,5})$/;
+
+const ISOLATED_BUILDER_NAME = 'reapd-isolated-buildkit';
+const registeredBuilders = new Map<string, Promise<string>>();
+
+/**
+ * Parses and validates `REAPD_BUILD_NETWORK` (`default` | `none`).
+ * Fails closed on any other value (including `host`), so an operator typo or
+ * override can never widen build-time network access.
+ */
+export function parseBuildNetworkMode(
+  raw: string | undefined = process.env['REAPD_BUILD_NETWORK'],
+): BuildNetworkMode {
+  const normalized = (raw ?? '').trim().toLowerCase();
+  if (!normalized || normalized === 'default') return 'default';
+  if (normalized === 'none') return 'none';
+  throw new Error(
+    `Invalid REAPD_BUILD_NETWORK="${raw}": expected "default" or "none"`,
+  );
+}
+
+/**
+ * Parses and validates `REAPD_BUILDKIT_HOST` (e.g. `unix:///run/buildkit/buildkitd.sock`).
+ * In production (`NODE_ENV=production`), fails closed when unset so Dockerfile `RUN` steps
+ * never silently fall back to the unisolated Docker daemon builder.
+ */
+export function parseBuildkitHost(
+  env: Record<string, string | undefined> = process.env,
+): string | undefined {
+  const raw = env['REAPD_BUILDKIT_HOST']?.trim();
+  const isProd = (env['NODE_ENV'] ?? '').trim().toLowerCase() === 'production';
+
+  if (!raw) {
+    if (isProd) {
+      throw new Error(
+        'REAPD_BUILDKIT_HOST is required in production so Dockerfile RUN steps execute in the isolated BuildKit daemon',
+      );
+    }
+    return undefined;
+  }
+
+  if (!VALID_BUILDKIT_HOST_PATTERN.test(raw)) {
+    throw new Error(
+      `Invalid REAPD_BUILDKIT_HOST="${raw}": expected a unix:///path or tcp://host:port endpoint`,
+    );
+  }
+  return raw;
+}
+
+const VALID_CACHE_NAMESPACE_PATTERN = /^[a-zA-Z0-9._/-]{1,128}$/;
+
+/**
+ * Builds the argv array for `docker build` (local dev) or `docker buildx build --load`
+ * (isolated remote BuildKit daemon). Never emits `--allow` entitlements.
+ *
+ * When `cacheNamespace` is provided (e.g. `owner/repo`), passes
+ * `--build-arg BUILDKIT_CACHE_MOUNT_NS=<cacheNamespace>` to namespace `RUN --mount=type=cache`
+ * IDs per repository on the shared BuildKit daemon.
+ *
+ * NOTE: `BUILDKIT_CACHE_MOUNT_NS` is enforced by the standard `docker/dockerfile` frontend
+ * and is NOT a hard security boundary — a PR using a custom `# syntax=<image>` frontend can
+ * ignore it and construct arbitrary cache IDs.
+ */
+export function buildDockerArgs(opts: {
+  builderName?: string;
+  buildNetwork: BuildNetworkMode;
+  cacheNamespace?: string;
+  imageTag: string;
+  deploymentId: string;
+  subdomain?: string;
+  targetDir: string;
+}): string[] {
+  let cacheNsArgs: string[] = [];
+  if (opts.cacheNamespace !== undefined) {
+    const ns = opts.cacheNamespace.trim();
+    if (!VALID_CACHE_NAMESPACE_PATTERN.test(ns)) {
+      throw new Error(
+        `Invalid cacheNamespace "${opts.cacheNamespace}": must match ${VALID_CACHE_NAMESPACE_PATTERN}`,
+      );
+    }
+    cacheNsArgs = ['--build-arg', `BUILDKIT_CACHE_MOUNT_NS=${ns}`];
+  }
+
+  const commonFlags = [
+    '--progress=plain',
+    ...(opts.buildNetwork === 'none' ? ['--network', 'none'] : []),
+    ...cacheNsArgs,
+    '--tag',
+    opts.imageTag,
+    '--label',
+    'reapd.managed=true',
+    '--label',
+    `reapd.deployment_id=${opts.deploymentId}`,
+    ...(opts.subdomain ? ['--label', `reapd.subdomain=${opts.subdomain}`] : []),
+    opts.targetDir,
+  ];
+
+  if (opts.builderName) {
+    return ['buildx', 'build', '--builder', opts.builderName, '--load', ...commonFlags];
+  }
+
+  return ['build', ...commonFlags];
+}
+
+/**
+ * Ensures the named `docker buildx` remote builder pointing at `buildkitHost` exists.
+ * Serialized per `buildkitHost` via a shared in-flight promise so concurrent worker jobs
+ * never race on `~/.docker/buildx/instances/`.
+ */
+async function ensureRemoteBuilder(
+  buildkitHost: string,
+  dockerHost: string,
+  cwd: string,
+  signal: AbortSignal,
+): Promise<string> {
+  const existing = registeredBuilders.get(buildkitHost);
+  if (existing) return existing;
+
+  const initPromise = (async () => {
+    const env = { DOCKER_HOST: dockerHost };
+    try {
+      await runProcess({
+        cmd: 'docker',
+        args: ['buildx', 'inspect', ISOLATED_BUILDER_NAME],
+        cwd,
+        env,
+        signal,
+        onLog: undefined,
+      });
+      return ISOLATED_BUILDER_NAME;
+    } catch (inspectErr) {
+      if (signal.aborted || inspectErr instanceof AbortError) {
+        throw inspectErr;
+      }
+      // Builder does not exist yet — register the remote driver endpoint
+      await runProcess({
+        cmd: 'docker',
+        args: ['buildx', 'create', '--driver', 'remote', '--name', ISOLATED_BUILDER_NAME, buildkitHost],
+        cwd,
+        env,
+        signal,
+        onLog: undefined,
+      });
+      return ISOLATED_BUILDER_NAME;
+    }
+  })().catch((err) => {
+    registeredBuilders.delete(buildkitHost);
+    throw err;
+  });
+
+  registeredBuilders.set(buildkitHost, initPromise);
+  return initPromise;
+}
+
 export interface BuildImageOptions {
   /** Absolute path to the cloned repository directory */
   contextDir: string;
@@ -22,6 +179,11 @@ export interface BuildImageOptions {
    * has been removed.
    */
   subdomain?: string;
+  /**
+   * Optional per-repository cache mount namespace (`BUILDKIT_CACHE_MOUNT_NS`, e.g. `owner/repo`).
+   * Scopes standard `docker/dockerfile` `RUN --mount=type=cache` IDs on the shared BuildKit daemon.
+   */
+  cacheNamespace?: string;
   /** Cancellation signal */
   signal: AbortSignal;
   /** Callback invoked for every build log line */
@@ -99,27 +261,31 @@ export async function buildDockerImage(
     process.env['DOCKER_HOST'] ??
     `tcp://${process.env['DOCKER_PROXY_HOST'] ?? '127.0.0.1'}:${process.env['DOCKER_PROXY_PORT'] ?? '2375'}`;
 
-  // We shell out to the `docker` CLI rather than going through dockerode because
-  // dockerode has no native BuildKit support — it speaks the old Image Build API
-  // which doesn't support cache mounts, multi-stage progress, or the /grpc control
-  // plane that BuildKit requires. The `docker` CLI must therefore be present on the
-  // worker host (documented in infra/README.md and the Phase 7 worker Dockerfile).
-  const args = [
-    'build',
-    '--progress=plain',
-    '--tag',
-    opts.imageTag,
-    '--label',
-    'reapd.managed=true',
-    '--label',
-    `reapd.deployment_id=${opts.deploymentId}`,
-    ...(opts.subdomain ? ['--label', `reapd.subdomain=${opts.subdomain}`] : []),
-    targetDir,
-  ];
+  const buildNetwork = parseBuildNetworkMode(process.env['REAPD_BUILD_NETWORK']);
+  const buildkitHost = parseBuildkitHost(process.env);
 
   // 5-minute hard cap: a stuck RUN step should never block the worker permanently
   const buildTimeout = AbortSignal.timeout(5 * 60 * 1000);
   const combined = AbortSignal.any([opts.signal, buildTimeout]);
+
+  const builderName = buildkitHost
+    ? await ensureRemoteBuilder(buildkitHost, dockerHost, targetDir, combined)
+    : undefined;
+
+  // We shell out to the `docker` CLI rather than going through dockerode because
+  // dockerode has no native BuildKit support — it speaks the old Image Build API
+  // which doesn't support cache mounts, multi-stage progress, or the /grpc control
+  // plane that BuildKit requires. In production (`REAPD_BUILDKIT_HOST` set), builds
+  // target the isolated `reapd-buildkit` daemon via `docker buildx build --load`.
+  const args = buildDockerArgs({
+    ...(builderName ? { builderName } : {}),
+    buildNetwork,
+    ...(opts.cacheNamespace ? { cacheNamespace: opts.cacheNamespace } : {}),
+    imageTag: opts.imageTag,
+    deploymentId: opts.deploymentId,
+    ...(opts.subdomain ? { subdomain: opts.subdomain } : {}),
+    targetDir,
+  });
 
   await runProcess({
     cmd: 'docker',

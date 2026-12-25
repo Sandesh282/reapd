@@ -106,6 +106,50 @@ services:
       timeout: 3s
       retries: 5
 
+  # ── Isolated BuildKit Daemon (Build-Time RUN Sandbox — Issue #36) ────────────
+  # Runs rootless `buildkitd` attached ONLY to `reapd-build-net` (`br-reapd-build`),
+  # with zero host ports and zero attachment to `control-internal` or `preview-edge`.
+  # The worker connects solely over the shared Unix socket volume (`buildkit_sock`) and
+  # loads finished images into Docker via `socket-proxy` (`docker buildx build --load`).
+  #
+  # Security & resource caveats:
+  #   - `apparmor=reapd-buildkit` (loaded by `infra/scripts/load-buildkit-apparmor.sh`) grants
+  #     `userns` only to this container so `kernel.apparmor_restrict_unprivileged_userns=1` stays
+  #     enabled host-wide on Ubuntu 24.04, and does NOT otherwise confine the container.
+  #   - `seccomp=unconfined` and `systempaths=unconfined` are required by rootless BuildKit;
+  #     this provides network and cgroup isolation for `RUN` steps, NOT gVisor `runsc` kernel isolation.
+  #   - `mem_limit`, `memswap_limit`, `cpus`, and `pids_limit` are SHARED across all concurrent
+  #     builds (`max-parallelism = 2`), not per-PR ceilings.
+  #   - BuildKit GC (`gckeepstorage` in `buildkitd.toml`) cleans cache periodically and is NOT
+  #     a hard disk quota.
+  buildkit:
+    image: moby/buildkit:v0.35.2-rootless@sha256:0d706fe3ed5604c894881c3c2b15a15f786f90520c3e40d3954b93c03db52585
+    container_name: reapd-buildkit
+    restart: unless-stopped
+    security_opt:
+      - seccomp=unconfined
+      - systempaths=unconfined
+      - apparmor=reapd-buildkit
+    mem_limit: ${REAPD_BUILDKIT_MEMORY_MB:-2048}m
+    memswap_limit: ${REAPD_BUILDKIT_MEMORY_MB:-2048}m
+    cpus: ${REAPD_BUILDKIT_CPUS:-2}
+    pids_limit: ${REAPD_BUILDKIT_PIDS:-512}
+    command:
+      - --config
+      - /etc/buildkit/buildkitd.toml
+    volumes:
+      - ./buildkit/buildkitd.toml:/etc/buildkit/buildkitd.toml:ro
+      - buildkit_sock:/run/user/1000/buildkit
+      - buildkit_cache:/home/user/.local/share/buildkit
+    networks:
+      - build-net
+    healthcheck:
+      test: ["CMD", "buildctl", "--addr", "unix:///run/user/1000/buildkit/buildkitd.sock", "debug", "workers"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
   # ── Fastify 5 API (`@reapd/api`) ─────────────────────────────────────────────
   api:
     build:
@@ -161,10 +205,13 @@ services:
       NODE_EXTRA_CA_CERTS: /etc/reapd/rootCA.pem
       REAPD_SMOKE_REQUIRED: ${REAPD_SMOKE_REQUIRED:-0}
       REAPD_ISOLATION_MARKER: /run/reapd/isolation-ok
+      REAPD_BUILDKIT_HOST: unix:///run/buildkit/buildkitd.sock
+      REAPD_BUILD_NETWORK: ${REAPD_BUILD_NETWORK:-default}
       TMPDIR: /var/lib/reapd-build
       REAPD_DASHBOARD_PUBLIC_URL: ${REAPD_DASHBOARD_PUBLIC_URL:-http://localhost:3000}
     volumes:
       - build_tmp:/var/lib/reapd-build
+      - buildkit_sock:/run/buildkit
       - /run/reapd:/run/reapd:ro
       - ${GITHUB_PRIVATE_KEY_PATH:-/dev/null}:/run/secrets/github-app.pem:ro
       - type: bind
@@ -180,6 +227,8 @@ services:
         condition: service_healthy
       socket-proxy:
         condition: service_started
+      buildkit:
+        condition: service_healthy
     networks:
       - control-internal
 
@@ -267,6 +316,10 @@ volumes:
     driver: local
   build_tmp:
     driver: local
+  buildkit_sock:
+    driver: local
+  buildkit_cache:
+    driver: local
   redis_data:
     driver: local
 
@@ -283,4 +336,13 @@ networks:
     ipam:
       config:
         - subnet: ${REAPD_PREVIEW_EDGE_SUBNET:-172.30.0.0/24}
+
+  build-net:
+    name: reapd-build-net
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: br-reapd-build
+    ipam:
+      config:
+        - subnet: ${REAPD_BUILD_NET_SUBNET:-172.31.0.0/24}
 
