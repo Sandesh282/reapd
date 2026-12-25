@@ -19,7 +19,8 @@ void test('loadRepoReapdConfig returns defaults when reapd.json is absent and pa
 
     await writeFile(
       join(workDir, 'reapd.json'),
-      JSON.stringify({
+      `\uFEFF${JSON.stringify({
+        $schema: 'https://reapd.sh/schemas/reapd.json',
         dockerfile: 'docker/Dockerfile.web',
         context: 'services/web',
         port: 8181,
@@ -34,16 +35,20 @@ void test('loadRepoReapdConfig returns defaults when reapd.json is absent and pa
         smoke: {
           path: '/app',
         },
-      }),
+      })}`,
     );
 
-    const loaded = await loadRepoReapdConfig(workDir, {
-      REAPD_MAX_MEMORY_MB: '1024',
-      REAPD_MAX_CPUS: '1.5',
-      REAPD_MAX_PIDS: '256',
-      REAPD_MAX_BUILD_TIMEOUT_SEC: '600',
-      REAPD_MAX_HEALTH_TIMEOUT_SEC: '60',
-    });
+    const loaded = await loadRepoReapdConfig(
+      workDir,
+      {
+        REAPD_MAX_MEMORY_MB: '1024',
+        REAPD_MAX_CPUS: '1.5',
+        REAPD_MAX_PIDS: '256',
+        REAPD_MAX_BUILD_TIMEOUT_SEC: '600',
+        REAPD_MAX_HEALTH_TIMEOUT_SEC: '60',
+      },
+      4,
+    );
 
     assert.equal(loaded.found, true);
     assert.equal(loaded.config.dockerfile, 'docker/Dockerfile.web');
@@ -57,6 +62,11 @@ void test('loadRepoReapdConfig returns defaults when reapd.json is absent and pa
     assert.equal(loaded.config.pidsLimit, 256);
     assert.equal(loaded.config.smokePath, '/app');
     assert.equal(loaded.clampedFields.length, 5);
+
+    // On a 1-vCPU host, maxCpus is further capped to hostCpus=1 even when REAPD_MAX_CPUS=2
+    const singleCore = await loadRepoReapdConfig(workDir, { REAPD_MAX_CPUS: '2' }, 1);
+    assert.equal(singleCore.config.nanoCpus, 1_000_000_000);
+    assert.ok(singleCore.clampedFields.some((f) => f.includes('resources.cpus (3 -> 1)')));
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

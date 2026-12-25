@@ -393,6 +393,13 @@ fi
 
 GEN2_ID="$(docker exec -i reapd-postgres psql -U reapd -d reapd -tAq -c \
   "SELECT id FROM deployments WHERE subdomain = 'pr-$TEST_PR_NUMBER' AND generation = 2 LIMIT 1;")"
+GEN2_SMOKE_STATUS="$(docker exec -i reapd-postgres psql -U reapd -d reapd -tAqc \
+  "SELECT t.status FROM test_runs t JOIN deployments d ON d.id = t.deployment_id WHERE d.subdomain = 'pr-$TEST_PR_NUMBER' AND d.generation = 2;")"
+if [[ "$GEN2_SMOKE_STATUS" != "PASSED" ]]; then
+  echo "❌ FAIL: expected Generation 2 smoke.path ('/app') check to record PASSED, got '$GEN2_SMOKE_STATUS'"
+  cat "$WORKER_LOG"
+  exit 1
+fi
 for _ in {1..20}; do
   GEN2_LAST="$(docker exec -i reapd-redis redis-cli XREVRANGE "logs:build:$GEN2_ID" + - COUNT 1)"
   if [[ "$GEN2_LAST" == *"end:LIVE"* ]]; then

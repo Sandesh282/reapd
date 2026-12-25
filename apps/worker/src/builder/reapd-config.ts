@@ -14,10 +14,12 @@
 
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
+import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
 import {
   clampReapdConfig,
   parseReapdHostCeilings,
+  REAPD_MIN_CPUS,
   ReapdConfigSchema,
   type ResolvedReapdConfig,
 } from '@reapd/types';
@@ -37,8 +39,17 @@ export interface LoadedRepoReapdConfig {
 export async function loadRepoReapdConfig(
   workDir: string,
   env: NodeJS.ProcessEnv = process.env,
+  hostCpus: number = availableParallelism(),
 ): Promise<LoadedRepoReapdConfig> {
   const ceilings = parseReapdHostCeilings(env);
+  // Cap CPU ceiling to the physical/virtual CPUs actually available on the Docker host so
+  // Docker Engine never rejects container creation on a 1-vCPU machine after tearing down a prior preview.
+  const effectiveHostCpus =
+    Number.isFinite(hostCpus) && hostCpus > 0
+      ? Math.max(REAPD_MIN_CPUS, hostCpus)
+      : ceilings.maxCpus;
+  ceilings.maxCpus = Math.min(ceilings.maxCpus, effectiveHostCpus);
+
   const resolvedRoot = await realpath(workDir);
   const candidatePath = join(resolvedRoot, REAPD_CONFIG_FILENAME);
 
@@ -96,7 +107,8 @@ export async function loadRepoReapdConfig(
 
   let rawJson: unknown;
   try {
-    rawJson = JSON.parse(rawText);
+    // Strip an optional leading UTF-8 BOM added by some editors before parsing JSON
+    rawJson = JSON.parse(rawText.replace(/^\uFEFF/, ''));
   } catch {
     throw new Error(`Invalid ${REAPD_CONFIG_FILENAME}: malformed JSON syntax`);
   }

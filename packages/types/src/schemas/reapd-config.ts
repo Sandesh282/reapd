@@ -21,6 +21,9 @@ export const REAPD_MIN_CPUS = 0.1;
 export const REAPD_MIN_PIDS = 16;
 export const REAPD_MIN_BUILD_TIMEOUT_SEC = 10;
 export const REAPD_MIN_HEALTH_TIMEOUT_SEC = 5;
+export const REAPD_DEFAULT_STUCK_BUILD_MINUTES = 20;
+/** Margin reserved inside the reconciler stuck-build window for clone + health + smoke phases */
+export const REAPD_BUILD_TIMEOUT_MARGIN_SEC = 180;
 
 const BYTES_PER_MB = 1024 * 1024;
 const NANOCPUS_PER_CPU = 1_000_000_000;
@@ -149,6 +152,7 @@ export const ReapdSmokeConfigSchema = z
 
 export const ReapdConfigSchema = z
   .object({
+    $schema: z.string().min(1).max(512).optional(),
     dockerfile: RelativeFilePathSchema.optional(),
     context: RelativeContextPathSchema.optional(),
     port: z.number().int().min(1).max(65535).optional(),
@@ -195,6 +199,7 @@ export interface ClampedReapdConfigResult {
 }
 
 function parseCeilingNumber(
+  envName: string,
   raw: string | undefined,
   fallback: number,
   floor: number,
@@ -203,45 +208,89 @@ function parseCeilingNumber(
   const trimmed = raw?.trim();
   if (!trimmed) return fallback;
   const parsed = Number(trimmed);
-  if (!Number.isFinite(parsed) || parsed < floor) {
-    return fallback;
+  if (
+    !Number.isFinite(parsed) ||
+    parsed < floor ||
+    (integer && !Number.isInteger(parsed))
+  ) {
+    throw new Error(
+      `Invalid ${envName}="${trimmed}": expected ${integer ? 'an integer' : 'a number'} >= ${floor}`,
+    );
   }
-  return integer ? Math.floor(parsed) : parsed;
+  return parsed;
 }
 
 /**
- * Parses operator-defined host maximums from an environment map (`REAPD_MAX_*`),
- * falling back to `DEFAULT_REAPD_HOST_CEILINGS` for unset or invalid values.
+ * Parses operator-defined host maximums from an environment map (`REAPD_MAX_*`).
+ * Unset or blank variables use `DEFAULT_REAPD_HOST_CEILINGS`; set but invalid values
+ * throw immediately so an operator typo (`REAPD_MAX_MEMORY_MB=1G` or `REAPD_MAX_CPUS=0,5`)
+ * never silently widens container limits to defaults.
  */
 export function parseReapdHostCeilings(
   env: Record<string, string | undefined>,
 ): ReapdHostCeilings {
+  const rawStuckMin = (
+    env['REAPD_STUCK_THRESHOLD_MINUTES'] ??
+    env['REAPD_STUCK_BUILD_MINUTES'] ??
+    ''
+  ).trim();
+  const parsedStuckMin = rawStuckMin ? Number(rawStuckMin) : Number.NaN;
+  const stuckMinutes =
+    Number.isFinite(parsedStuckMin) && parsedStuckMin > 0
+      ? parsedStuckMin
+      : REAPD_DEFAULT_STUCK_BUILD_MINUTES;
+  const maxAllowedBuildTimeoutSec = Math.max(
+    REAPD_MIN_BUILD_TIMEOUT_SEC,
+    Math.floor(stuckMinutes * 60) - REAPD_BUILD_TIMEOUT_MARGIN_SEC,
+  );
+
+  const rawMaxBuild = env['REAPD_MAX_BUILD_TIMEOUT_SEC'];
+  let maxBuildTimeoutSec: number;
+  if (rawMaxBuild?.trim()) {
+    maxBuildTimeoutSec = parseCeilingNumber(
+      'REAPD_MAX_BUILD_TIMEOUT_SEC',
+      rawMaxBuild,
+      DEFAULT_REAPD_HOST_CEILINGS.maxBuildTimeoutSec,
+      REAPD_MIN_BUILD_TIMEOUT_SEC,
+      true,
+    );
+    if (maxBuildTimeoutSec > maxAllowedBuildTimeoutSec) {
+      throw new Error(
+        `Invalid REAPD_MAX_BUILD_TIMEOUT_SEC="${rawMaxBuild.trim()}": must not exceed ${maxAllowedBuildTimeoutSec}s (reconciler stuck-build threshold ${stuckMinutes}m minus ${REAPD_BUILD_TIMEOUT_MARGIN_SEC}s lifecycle margin; raise REAPD_STUCK_THRESHOLD_MINUTES first)`,
+      );
+    }
+  } else {
+    maxBuildTimeoutSec = Math.min(
+      DEFAULT_REAPD_HOST_CEILINGS.maxBuildTimeoutSec,
+      maxAllowedBuildTimeoutSec,
+    );
+  }
+
   return {
     maxMemoryMb: parseCeilingNumber(
+      'REAPD_MAX_MEMORY_MB',
       env['REAPD_MAX_MEMORY_MB'],
       DEFAULT_REAPD_HOST_CEILINGS.maxMemoryMb,
       REAPD_MIN_MEMORY_MB,
       true,
     ),
     maxCpus: parseCeilingNumber(
+      'REAPD_MAX_CPUS',
       env['REAPD_MAX_CPUS'],
       DEFAULT_REAPD_HOST_CEILINGS.maxCpus,
       REAPD_MIN_CPUS,
       false,
     ),
     maxPids: parseCeilingNumber(
+      'REAPD_MAX_PIDS',
       env['REAPD_MAX_PIDS'],
       DEFAULT_REAPD_HOST_CEILINGS.maxPids,
       REAPD_MIN_PIDS,
       true,
     ),
-    maxBuildTimeoutSec: parseCeilingNumber(
-      env['REAPD_MAX_BUILD_TIMEOUT_SEC'],
-      DEFAULT_REAPD_HOST_CEILINGS.maxBuildTimeoutSec,
-      REAPD_MIN_BUILD_TIMEOUT_SEC,
-      true,
-    ),
+    maxBuildTimeoutSec,
     maxHealthTimeoutSec: parseCeilingNumber(
+      'REAPD_MAX_HEALTH_TIMEOUT_SEC',
       env['REAPD_MAX_HEALTH_TIMEOUT_SEC'],
       DEFAULT_REAPD_HOST_CEILINGS.maxHealthTimeoutSec,
       REAPD_MIN_HEALTH_TIMEOUT_SEC,

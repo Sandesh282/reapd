@@ -13,6 +13,7 @@ void test('ReapdConfigSchema parses valid full and minimal manifests and normali
   assert.deepEqual(empty, {});
 
   const full = ReapdConfigSchema.parse({
+    $schema: 'https://reapd.sh/schemas/reapd.json',
     dockerfile: './docker/Dockerfile.web',
     context: './services/web/',
     port: 8181,
@@ -159,11 +160,38 @@ void test('clampReapdConfig applies defaults and clamps over-budget values to op
   assert.equal(clamped.config.smokePath, '/welcome');
   assert.equal(clamped.clampedFields.length, 5);
 
-  // Invalid / below-floor env vars fall back to DEFAULT_REAPD_HOST_CEILINGS
-  const fallbackCeilings = parseReapdHostCeilings({
-    REAPD_MAX_MEMORY_MB: '-10',
-    REAPD_MAX_CPUS: 'not-a-number',
-    REAPD_MAX_PIDS: '0',
+  // Unset or blank env vars use DEFAULT_REAPD_HOST_CEILINGS
+  assert.deepEqual(
+    parseReapdHostCeilings({ REAPD_MAX_MEMORY_MB: '   ' }),
+    DEFAULT_REAPD_HOST_CEILINGS,
+  );
+
+  // Set but malformed, below-floor, or non-integer values throw explicitly (never silently widen)
+  assert.throws(
+    () => parseReapdHostCeilings({ REAPD_MAX_MEMORY_MB: '1G' }),
+    /Invalid REAPD_MAX_MEMORY_MB="1G"/,
+  );
+  assert.throws(
+    () => parseReapdHostCeilings({ REAPD_MAX_CPUS: '0,5' }),
+    /Invalid REAPD_MAX_CPUS="0,5"/,
+  );
+  assert.throws(
+    () => parseReapdHostCeilings({ REAPD_MAX_PIDS: '100.5' }),
+    /Invalid REAPD_MAX_PIDS="100.5"/,
+  );
+  assert.throws(
+    () => parseReapdHostCeilings({ REAPD_MAX_MEMORY_MB: '-10' }),
+    /Invalid REAPD_MAX_MEMORY_MB="-10"/,
+  );
+
+  // Build timeout ceiling must stay below the reconciler stuck-build threshold (default 20m - 180s = 1020s)
+  assert.throws(
+    () => parseReapdHostCeilings({ REAPD_MAX_BUILD_TIMEOUT_SEC: '3600' }),
+    /Invalid REAPD_MAX_BUILD_TIMEOUT_SEC="3600": must not exceed 1020s/,
+  );
+  const raisedStuckCeilings = parseReapdHostCeilings({
+    REAPD_STUCK_THRESHOLD_MINUTES: '70',
+    REAPD_MAX_BUILD_TIMEOUT_SEC: '3600',
   });
-  assert.deepEqual(fallbackCeilings, DEFAULT_REAPD_HOST_CEILINGS);
+  assert.equal(raisedStuckCeilings.maxBuildTimeoutSec, 3600);
 });
