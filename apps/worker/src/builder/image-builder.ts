@@ -59,21 +59,44 @@ export function parseBuildkitHost(
   return raw;
 }
 
+const VALID_CACHE_NAMESPACE_PATTERN = /^[a-zA-Z0-9._/-]{1,128}$/;
+
 /**
  * Builds the argv array for `docker build` (local dev) or `docker buildx build --load`
  * (isolated remote BuildKit daemon). Never emits `--allow` entitlements.
+ *
+ * When `cacheNamespace` is provided (e.g. `owner/repo`), passes
+ * `--build-arg BUILDKIT_CACHE_MOUNT_NS=<cacheNamespace>` to namespace `RUN --mount=type=cache`
+ * IDs per repository on the shared BuildKit daemon.
+ *
+ * NOTE: `BUILDKIT_CACHE_MOUNT_NS` is enforced by the standard `docker/dockerfile` frontend
+ * and is NOT a hard security boundary — a PR using a custom `# syntax=<image>` frontend can
+ * ignore it and construct arbitrary cache IDs.
  */
 export function buildDockerArgs(opts: {
   builderName?: string;
   buildNetwork: BuildNetworkMode;
+  cacheNamespace?: string;
   imageTag: string;
   deploymentId: string;
   subdomain?: string;
   targetDir: string;
 }): string[] {
+  let cacheNsArgs: string[] = [];
+  if (opts.cacheNamespace !== undefined) {
+    const ns = opts.cacheNamespace.trim();
+    if (!VALID_CACHE_NAMESPACE_PATTERN.test(ns)) {
+      throw new Error(
+        `Invalid cacheNamespace "${opts.cacheNamespace}": must match ${VALID_CACHE_NAMESPACE_PATTERN}`,
+      );
+    }
+    cacheNsArgs = ['--build-arg', `BUILDKIT_CACHE_MOUNT_NS=${ns}`];
+  }
+
   const commonFlags = [
     '--progress=plain',
     ...(opts.buildNetwork === 'none' ? ['--network', 'none'] : []),
+    ...cacheNsArgs,
     '--tag',
     opts.imageTag,
     '--label',
@@ -156,6 +179,11 @@ export interface BuildImageOptions {
    * has been removed.
    */
   subdomain?: string;
+  /**
+   * Optional per-repository cache mount namespace (`BUILDKIT_CACHE_MOUNT_NS`, e.g. `owner/repo`).
+   * Scopes standard `docker/dockerfile` `RUN --mount=type=cache` IDs on the shared BuildKit daemon.
+   */
+  cacheNamespace?: string;
   /** Cancellation signal */
   signal: AbortSignal;
   /** Callback invoked for every build log line */
@@ -252,6 +280,7 @@ export async function buildDockerImage(
   const args = buildDockerArgs({
     ...(builderName ? { builderName } : {}),
     buildNetwork,
+    ...(opts.cacheNamespace ? { cacheNamespace: opts.cacheNamespace } : {}),
     imageTag: opts.imageTag,
     deploymentId: opts.deploymentId,
     ...(opts.subdomain ? { subdomain: opts.subdomain } : {}),
