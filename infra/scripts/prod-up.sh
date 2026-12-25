@@ -29,35 +29,53 @@ for cert_file in preview.localhost.pem preview.localhost-key.pem rootCA.pem; do
   fi
 done
 
-read_env_file_var() {
-  local var_name="$1"
-  awk -v key="$var_name" '
-    $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
-      sub(/^[^=]*=/, "")
-      gsub(/^[[:space:]"'\'']+|[[:space:]"'\'']+$/, "")
-      val = $0
-    }
-    END { print val }
-  ' "$ENV_FILE"
+# Delegate `.env` + exported-shell variable resolution directly to Docker Compose via a minimal
+# stdin spec (`-f -`) so quote stripping, inline `#` comments (`GITHUB_PRIVATE_KEY="" # comment`),
+# multiline PEMs, `export` prefixes, and shell-over-env-file precedence match Compose 1:1 without
+# prematurely validating `volumes:` in `docker-compose.prod.yml` or exposing the PEM secret in stdout.
+PROBE_JSON="$(
+  docker compose --env-file "$ENV_FILE" -f - config --format json <<'YAML'
+services:
+  probe:
+    image: scratch
+    environment:
+      HAS_INLINE: "${GITHUB_PRIVATE_KEY:+1}"
+      KEY_PATH: "${GITHUB_PRIVATE_KEY_PATH:-}"
+YAML
+)"
+
+extract_probe_env() {
+  local key="$1"
+  if command -v jq >/dev/null 2>&1; then
+    jq -r --arg k "$key" '.services.probe.environment[$k] // ""' <<<"$PROBE_JSON"
+  elif command -v node >/dev/null 2>&1; then
+    node -e '
+      const fs = require("node:fs");
+      const data = JSON.parse(fs.readFileSync(0, "utf8"));
+      process.stdout.write(String(data.services?.probe?.environment?.[process.argv[1]] ?? ""));
+    ' "$key" <<<"$PROBE_JSON"
+  else
+    awk -v k="\"$key\":" '
+      index($0, k) {
+        sub(/^[^:]*:[[:space:]]*"/, "")
+        sub(/",?[[:space:]]*$/, "")
+        gsub(/\\"/, "\"")
+        gsub(/\\\\/, "\\")
+        printf "%s", $0
+        exit
+      }
+    ' <<<"$PROBE_JSON"
+  fi
 }
 
-# Match Docker Compose variable precedence (exported shell environment overrides ENV_FILE)
-# and worker credential precedence (`apps/worker/src/github/auth.ts` prefers inline
-# GITHUB_PRIVATE_KEY over GITHUB_PRIVATE_KEY_PATH).
-if [[ -n "${GITHUB_PRIVATE_KEY+x}" ]]; then
-  EFFECTIVE_INLINE_KEY="$GITHUB_PRIVATE_KEY"
-else
-  EFFECTIVE_INLINE_KEY="$(read_env_file_var GITHUB_PRIVATE_KEY)"
-fi
+HAS_EFFECTIVE_INLINE_KEY="$(extract_probe_env HAS_INLINE)"
+EFFECTIVE_KEY_PATH="$(extract_probe_env KEY_PATH)"
+unset PROBE_JSON
 
-if [[ -n "${GITHUB_PRIVATE_KEY_PATH+x}" ]]; then
-  EFFECTIVE_KEY_PATH="$GITHUB_PRIVATE_KEY_PATH"
-else
-  EFFECTIVE_KEY_PATH="$(read_env_file_var GITHUB_PRIVATE_KEY_PATH)"
-fi
-
-if [[ -n "$EFFECTIVE_INLINE_KEY" ]]; then
-  # Inline key is authoritative in auth.ts; neutralize any stale file path from ENV_FILE so
+# Worker credential precedence (`apps/worker/src/github/auth.ts`) prefers inline
+# GITHUB_PRIVATE_KEY over GITHUB_PRIVATE_KEY_PATH.
+if [[ "$HAS_EFFECTIVE_INLINE_KEY" == "1" ]]; then
+  # Inline key is authoritative in auth.ts; clear any stale file path from ENV_FILE so
   # Compose mounts `/dev/null` instead of failing or creating a directory at an unused path.
   export GITHUB_PRIVATE_KEY_PATH=""
 elif [[ -n "$EFFECTIVE_KEY_PATH" ]]; then
