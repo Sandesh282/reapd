@@ -400,6 +400,13 @@ if [[ "$GEN2_SMOKE_STATUS" != "PASSED" ]]; then
   cat "$WORKER_LOG"
   exit 1
 fi
+GEN2_API_DETAIL="$(curl -fsSL "http://127.0.0.1:$API_PORT/api/deployments/$GEN2_ID")"
+node -e '
+  const assert = require("node:assert/strict");
+  const { deployment } = JSON.parse(process.argv[1]);
+  assert.equal(deployment.previewUrl, "https://pr-301.preview.localhost/app");
+  assert.equal(deployment.testRun?.testedPath, "/app");
+' "$GEN2_API_DETAIL"
 for _ in {1..20}; do
   GEN2_LAST="$(docker exec -i reapd-redis redis-cli XREVRANGE "logs:build:$GEN2_ID" + - COUNT 1)"
   if [[ "$GEN2_LAST" == *"end:LIVE"* ]]; then

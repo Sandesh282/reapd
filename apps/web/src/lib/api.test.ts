@@ -47,6 +47,10 @@ void test('formatDurationMs, shortSha, and getDeploymentLogsSseUrl format values
     'pr-501.preview.localhost',
   );
   assert.equal(
+    formatPreviewHost('https://pr-501.preview.localhost/app?tab=1', 'pr-501'),
+    'pr-501.preview.localhost/app?tab=1',
+  );
+  assert.equal(
     getDeploymentLogsSseUrl('11111111-1111-4111-8111-111111111111', 'http://127.0.0.1:3001/'),
     'http://127.0.0.1:3001/api/deployments/11111111-1111-4111-8111-111111111111/logs',
   );

@@ -11,7 +11,11 @@ import { fileURLToPath } from 'node:url';
 import { Worker, Queue } from 'bullmq';
 import { Redis } from 'ioredis';
 import { db, countDeploymentsByStatus } from '@reapd/db';
-import { parseReapdHostCeilings, type DeploymentStatus } from '@reapd/types';
+import {
+  parseReapdHostCeilings,
+  parseReapdStuckThresholdMinutes,
+  type DeploymentStatus,
+} from '@reapd/types';
 import { abortAllActiveBuilds, buildJobHandler, type BuildJobPayload } from './jobs/build.js';
 import { startIsolationGate, type IsolationGateHandle } from './isolation-gate.js';
 import { redactSecrets } from './logs/log-sink.js';
@@ -86,14 +90,16 @@ if (isMainModule) {
     console.error('❌ REDIS_URL is not set — run `npm run env:init` to generate local credentials');
     process.exit(1);
   }
-  if (enableWorker) {
-    try {
+  try {
+    if (enableWorker) {
       parseReapdHostCeilings(process.env);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error(`❌ Invalid host ceiling configuration: ${msg}`);
-      process.exit(1);
+    } else if (enableReconciler) {
+      parseReapdStuckThresholdMinutes(process.env);
     }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(`❌ Invalid host ceiling / stuck-threshold configuration: ${msg}`);
+    process.exit(1);
   }
   const queueName = process.env['REAPD_BUILD_QUEUE'] ?? 'build';
 

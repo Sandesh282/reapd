@@ -5,6 +5,7 @@ import {
   clampReapdConfig,
   DEFAULT_REAPD_HOST_CEILINGS,
   parseReapdHostCeilings,
+  parseReapdStuckThresholdMinutes,
   ReapdConfigSchema,
 } from './reapd-config.js';
 
@@ -194,4 +195,27 @@ void test('clampReapdConfig applies defaults and clamps over-budget values to op
     REAPD_MAX_BUILD_TIMEOUT_SEC: '3600',
   });
   assert.equal(raisedStuckCeilings.maxBuildTimeoutSec, 3600);
+});
+
+void test('health timeout ceiling and stuck threshold are validated against the reconciler window', () => {
+  assert.throws(
+    () => parseReapdHostCeilings({ REAPD_MAX_HEALTH_TIMEOUT_SEC: '1800' }),
+    /Invalid REAPD_MAX_HEALTH_TIMEOUT_SEC="1800": must not exceed 1020s/,
+  );
+  const short = parseReapdHostCeilings({ REAPD_STUCK_THRESHOLD_MINUTES: '4' });
+  assert.equal(short.maxBuildTimeoutSec, 60);
+  assert.equal(short.maxHealthTimeoutSec, 60);
+
+  // Blank REAPD_STUCK_THRESHOLD_MINUTES falls back to REAPD_STUCK_BUILD_MINUTES alias
+  assert.equal(
+    parseReapdStuckThresholdMinutes({
+      REAPD_STUCK_THRESHOLD_MINUTES: '  ',
+      REAPD_STUCK_BUILD_MINUTES: '30',
+    }),
+    30,
+  );
+  assert.throws(
+    () => parseReapdStuckThresholdMinutes({ REAPD_STUCK_THRESHOLD_MINUTES: '20m' }),
+    /Invalid REAPD_STUCK_THRESHOLD_MINUTES="20m"/,
+  );
 });

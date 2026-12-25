@@ -11,6 +11,7 @@ import {
   createDockerClient,
   createPreviewContainer,
   forceRemoveContainer,
+  isContainerRunning,
   removeImage,
   listManagedContainers,
   listManagedImages,
@@ -61,6 +62,12 @@ async function runUp(rawArgs: string[]): Promise<void> {
   const prNumber = Number(values.pr);
   if (!Number.isInteger(prNumber) || prNumber <= 0) {
     throw new Error(`Invalid --pr number: ${values.pr}`);
+  }
+
+  for (const flag of ['subpath', 'dockerfile'] as const) {
+    if (values[flag] !== undefined && !values[flag].trim()) {
+      throw new Error(`Invalid --${flag} value: must not be empty`);
+    }
   }
 
   if (values.port !== undefined) {
@@ -166,20 +173,28 @@ async function runUp(rawArgs: string[]): Promise<void> {
   });
 
   const previewUrl = `https://${subdomain}.preview.localhost`;
+  const publishedUrl =
+    repoConfig.smokePath === '/' ? previewUrl : `${previewUrl}${repoConfig.smokePath}`;
   const healthUrl = `${previewUrl}${healthPath}`;
 
   console.log(`⏳ Polling readiness at ${healthUrl} ...`);
   try {
-    await pollUntilHealthy(healthUrl, ac.signal, { maxWaitMs: repoConfig.healthTimeoutMs });
+    await pollUntilHealthy(healthUrl, ac.signal, {
+      maxWaitMs: repoConfig.healthTimeoutMs,
+      verifyTarget: () => isContainerRunning(docker, container.id, container.name),
+    });
   } catch (err) {
-    // Roll back the container so we don't leave a dangling, unreachable preview
-    console.error(`⚠️  Health-check failed — rolling back container ${container.name} ...`);
-    await forceRemoveContainer(docker, container.name).catch(() => {/* best-effort */});
+    // Roll back by unique container ID (never shared container.name) so a late failure
+    // or interruption cannot tear down a newer invocation's preview container on the same PR.
+    console.error(
+      `⚠️  Health-check failed — rolling back container ${container.id.slice(0, 12)} (${container.name}) ...`,
+    );
+    await forceRemoveContainer(docker, container.id).catch(() => {/* best-effort */});
     throw err;
   }
 
   console.log(
-    `🟢 LIVE: ${previewUrl} (container=${container.id.slice(0, 12)}, image=${imageTag})`
+    `🟢 LIVE: ${publishedUrl} (container=${container.id.slice(0, 12)}, image=${imageTag})`
   );
 }
 

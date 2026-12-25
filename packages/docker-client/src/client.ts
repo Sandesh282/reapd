@@ -188,17 +188,50 @@ export async function createPreviewContainer(
 }
 
 /**
+ * Returns `true` iff the specific container ID still exists, its Docker state is `Running`,
+ * and (when `expectedName` is provided) it still owns that container name.
+ * Used during readiness polling to tie health responses on a shared `pr-<n>.preview.localhost`
+ * hostname to the exact container instance created by the current invocation.
+ */
+export async function isContainerRunning(
+  docker: Dockerode,
+  containerId: string,
+  expectedName?: string
+): Promise<boolean> {
+  try {
+    const info = await docker.getContainer(containerId).inspect();
+    if (!info.State?.Running) return false;
+    if (expectedName) {
+      const actualName = (info.Name ?? '').replace(/^\//, '');
+      if (actualName && actualName !== expectedName) return false;
+    }
+    return true;
+  } catch (err: unknown) {
+    if (isDockerNotFoundError(err)) return false;
+    throw err;
+  }
+}
+
+/**
  * Polls a container's HTTP health endpoint with exponential backoff.
  * Used in the STARTING phase before transitioning to TESTING.
  *
- * @param containerId  Docker container ID
- * @param internalUrl  URL to poll (e.g. http://container-ip:3000/health)
+ * @param internalUrl  URL to poll (e.g. https://pr-104.preview.localhost/health)
  * @param signal       AbortSignal — throws AbortError if superseded
  */
 export async function pollUntilHealthy(
   internalUrl: string,
   signal: AbortSignal,
-  opts?: { maxWaitMs?: number; initialDelayMs?: number }
+  opts?: {
+    maxWaitMs?: number;
+    initialDelayMs?: number;
+    /**
+     * Optional instance liveness/ownership probe checked before issuing a request and again
+     * before accepting a healthy HTTP response on a reusable subdomain URL. Returning `false`
+     * fails immediately rather than crediting a replacement container's response.
+     */
+    verifyTarget?: () => Promise<boolean>;
+  }
 ): Promise<void> {
   const maxWait = opts?.maxWaitMs ?? 30_000;
   let delay = opts?.initialDelayMs ?? 250;
@@ -209,15 +242,43 @@ export async function pollUntilHealthy(
   while (Date.now() < deadline) {
     if (signal.aborted) throw new AbortError('Health-check aborted: deployment superseded');
 
+    if (opts?.verifyTarget && !(await opts.verifyTarget())) {
+      throw new Error(
+        `Health-check failed for ${internalUrl}: preview container stopped or was replaced`
+      );
+    }
+    if (signal.aborted) throw new AbortError('Health-check aborted: deployment superseded');
+
+    const remainingBeforeProbe = deadline - Date.now();
+    if (remainingBeforeProbe <= 0) break;
+
     try {
-      // Bound each attempt to 2s so a half-open connection can't outlive the deadline
-      const status = await probeHttpStatus(internalUrl, signal, 2_000);
+      // Bound each attempt by 2s and by the remaining budget. The abort signal is a hard cap;
+      // the request `timeout` option alone only limits socket inactivity.
+      const budget = Math.max(1, Math.min(2_000, remainingBeforeProbe));
+      const attempt = AbortSignal.any([signal, AbortSignal.timeout(budget)]);
+      const status = await probeHttpStatus(internalUrl, attempt, budget);
       // Note: Traefik returns 404 while its Docker provider is still discovering
       // the newly started container (or 502 while the container port is booting).
-      if (status >= 200 && status < 500 && status !== 404) return;
+      if (status >= 200 && status < 500 && status !== 404) {
+        if (opts?.verifyTarget && !(await opts.verifyTarget())) {
+          throw new Error(
+            `Health-check failed for ${internalUrl}: preview container stopped or was replaced`
+          );
+        }
+        if (Date.now() <= deadline) return;
+        lastError = `HTTP ${status} (exceeded deadline)`;
+        break;
+      }
       lastError = `HTTP ${status}`;
     } catch (err: unknown) {
       if (signal.aborted) throw new AbortError('Health-check aborted: deployment superseded');
+      if (
+        err instanceof Error &&
+        err.message.includes('preview container stopped or was replaced')
+      ) {
+        throw err;
+      }
       // Surface TLS certificate chain errors immediately instead of silently retrying for 30s
       const code = (err as { code?: string })?.code;
       if (
@@ -233,7 +294,9 @@ export async function pollUntilHealthy(
       // Connection refused / attempt timeout — container not ready yet
     }
 
-    await sleep(delay, signal);
+    const remainingForSleep = deadline - Date.now();
+    if (remainingForSleep <= 0) break;
+    await sleep(Math.min(delay, remainingForSleep), signal);
     delay = Math.min(delay * 2, 4_000); // cap at 4s between retries
   }
 

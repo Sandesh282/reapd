@@ -1,9 +1,13 @@
 // packages/docker-client/src/client.test.ts
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import test from 'node:test';
 import type Dockerode from 'dockerode';
 import {
   createPreviewContainer,
+  isContainerRunning,
+  pollUntilHealthy,
   resolveContainerRuntime,
   resolvePreviewIngressTarget,
 } from './client.js';
@@ -171,6 +175,95 @@ test('createPreviewContainer applies custom resource overrides with MemorySwap p
         memoryBytes: 1024,
       }),
     /Invalid memoryBytes/,
+  );
+});
+
+test('pollUntilHealthy never waits or accepts readiness past its deadline', async () => {
+  const server = createServer((_req, res) => {
+    setTimeout(() => res.end('ok'), 600);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  const startedAt = Date.now();
+  try {
+    await assert.rejects(
+      () =>
+        pollUntilHealthy(`http://127.0.0.1:${port}/`, new AbortController().signal, {
+          maxWaitMs: 300,
+        }),
+      /timed out after 300ms/,
+    );
+    assert.ok(Date.now() - startedAt < 550);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test('pollUntilHealthy rejects readiness answered by a replacement container when verifyTarget turns false', async () => {
+  let checks = 0;
+  const server = createServer((_req, res) => {
+    res.writeHead(200);
+    res.end('ok-from-replacement');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  try {
+    await assert.rejects(
+      () =>
+        pollUntilHealthy(`http://127.0.0.1:${port}/health`, new AbortController().signal, {
+          maxWaitMs: 2_000,
+          verifyTarget: async () => {
+            checks += 1;
+            // Alive before the HTTP probe starts, then removed/replaced by the time 200 OK returns
+            return checks === 1;
+          },
+        }),
+      /preview container stopped or was replaced/,
+    );
+    assert.equal(checks, 2);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+
+  // Also verify isContainerRunning handles running, exited, renamed, and 404 containers
+  const makeFakeDocker = (inspectImpl: () => Promise<unknown>): Dockerode =>
+    ({
+      getContainer: () => ({ inspect: inspectImpl }),
+    }) as unknown as Dockerode;
+
+  assert.equal(
+    await isContainerRunning(
+      makeFakeDocker(async () => ({ Name: '/reapd-pr-104', State: { Running: true } })),
+      'cid-1',
+      'reapd-pr-104',
+    ),
+    true,
+  );
+  assert.equal(
+    await isContainerRunning(
+      makeFakeDocker(async () => ({ Name: '/reapd-pr-104-old', State: { Running: true } })),
+      'cid-1',
+      'reapd-pr-104',
+    ),
+    false,
+  );
+  assert.equal(
+    await isContainerRunning(
+      makeFakeDocker(async () => ({ Name: '/reapd-pr-104', State: { Running: false } })),
+      'cid-1',
+    ),
+    false,
+  );
+  assert.equal(
+    await isContainerRunning(
+      makeFakeDocker(async () => {
+        throw Object.assign(new Error('No such container'), { statusCode: 404 });
+      }),
+      'cid-missing',
+    ),
+    false,
   );
 });
 

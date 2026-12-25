@@ -124,8 +124,9 @@ export async function resolveBuildTargets(opts: {
   } catch {
     // Dogfooding fallback (non-production): when testing against Sandesh282/reapd
     // itself without an explicit subpath or dockerfile, build `sample-app/Dockerfile`.
+    // An explicit `--subpath .` means "the root", so it must not fall back to sample-app.
     const effectiveEnv = opts.nodeEnv ?? process.env['NODE_ENV'];
-    if (!normalizedSubpath && effectiveEnv !== 'production') {
+    if (opts.subpath === undefined && effectiveEnv !== 'production') {
       const sampleDir = join(resolvedContext, 'sample-app');
       const sampleDockerfile = join(sampleDir, 'Dockerfile');
       try {

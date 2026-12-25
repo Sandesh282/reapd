@@ -22,6 +22,7 @@ import {
   createDockerClient,
   createPreviewContainer,
   forceRemoveContainer,
+  isContainerRunning,
   listManagedImages,
   pollUntilHealthy,
   removeImage,
@@ -85,12 +86,23 @@ function toBuildLogEndStatus(status: DeploymentStatus): BuildLogEndStatus {
 async function bestEffortPostStickyPrComment(params: {
   deployment: DeploymentWithRepo;
   status: 'LIVE' | 'FAILED';
+  previewUrl?: string;
+  testedPath?: string;
   buildDurationMs: number | null;
   smokeResult: SmokeTestRunSummary | null;
   failureReason?: string | null;
   signal: AbortSignal;
 }): Promise<void> {
-  const { deployment, status, buildDurationMs, smokeResult, failureReason, signal } = params;
+  const {
+    deployment,
+    status,
+    previewUrl,
+    testedPath,
+    buildDurationMs,
+    smokeResult,
+    failureReason,
+    signal,
+  } = params;
   try {
     const res = await upsertPrComment({
       deploymentId: deployment.id,
@@ -102,10 +114,15 @@ async function bestEffortPostStickyPrComment(params: {
       commitSha: deployment.commitSha,
       generation: deployment.generation,
       status,
-      previewUrl: deployment.previewUrl.replace(/\/+$/, ''),
+      previewUrl: (previewUrl ?? deployment.previewUrl).replace(/\/+$/, '') || deployment.previewUrl,
       buildDurationMs,
       ...(failureReason ? { failureReason } : {}),
-      smoke: smokeResult,
+      smoke: smokeResult
+        ? {
+            ...smokeResult,
+            ...(testedPath ? { testedPath } : {}),
+          }
+        : null,
       getStickyState: (prId) => getPullRequestStickyCommentState(db, prId),
       setStickyCommentId: (prId, commentId, gen) =>
         setPullRequestStickyCommentId(db, prId, commentId, gen),
@@ -138,6 +155,8 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
   let deployment: DeploymentWithRepo | null = null;
   let buildDurationMs: number | null = null;
   let smokeResult: SmokeTestRunSummary | null = null;
+  let publishedPreviewUrl: string | undefined;
+  let configuredSmokePath: string | undefined;
 
   try {
     // ── Subscribe to cancel channel BEFORE reading state or starting work ────
@@ -221,6 +240,11 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
     try {
       const loadedConfig = await loadRepoReapdConfig(cloned.workDir);
       repoConfig = loadedConfig.config;
+      configuredSmokePath = repoConfig.smokePath;
+      publishedPreviewUrl =
+        repoConfig.smokePath === '/'
+          ? basePreviewUrl
+          : `${basePreviewUrl}${repoConfig.smokePath}`;
       if (loadedConfig.found) {
         sink.write(
           'system',
@@ -296,6 +320,9 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
       toStatus: 'STARTING',
       imageTag,
       buildDurationMs,
+      ...(repoConfig.smokePath !== '/'
+        ? { reason: `Preview path: ${repoConfig.smokePath}` }
+        : {}),
     });
     if (!startTrans.transitioned) {
       await removeImage(docker, imageTag).catch(() => {});
@@ -354,7 +381,10 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
     const healthUrl = `${basePreviewUrl}${repoConfig.healthPath}`;
     sink.write('system', 'stdout', `[reapd] Probing health endpoint ${healthUrl}...`);
     try {
-      await pollUntilHealthy(healthUrl, ac.signal, { maxWaitMs: repoConfig.healthTimeoutMs });
+      await pollUntilHealthy(healthUrl, ac.signal, {
+        maxWaitMs: repoConfig.healthTimeoutMs,
+        verifyTarget: () => isContainerRunning(docker, container.id, container.name),
+      });
     } catch (err) {
       // Remove by unique `container.id` (never `container.name`) so an aborting
       // worker can never destroy a newer generation's container on the same PR.
@@ -368,6 +398,7 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
       deploymentId,
       toStatus: 'TESTING',
       containerId: container.id,
+      reason: `Smoke check path: ${repoConfig.smokePath}`,
     });
     if (!testTrans.transitioned) {
       await forceRemoveContainer(docker, container.id).catch(() => {});
@@ -377,8 +408,7 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
       return;
     }
 
-    const smokeTargetUrl =
-      repoConfig.smokePath === '/' ? basePreviewUrl : `${basePreviewUrl}${repoConfig.smokePath}`;
+    const smokeTargetUrl = publishedPreviewUrl ?? basePreviewUrl;
 
     try {
       smokeResult = await runPlaywrightSmokeCheck({
@@ -435,15 +465,17 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
     // post-LIVE log sealing so no error after commit can enter the catch block.
     deploymentsTotal.inc({ status: 'LIVE' });
     finalBuildStatus = 'LIVE';
-    sink.write('system', 'stdout', `[reapd] Preview LIVE at ${basePreviewUrl}`);
+    sink.write('system', 'stdout', `[reapd] Preview LIVE at ${smokeTargetUrl}`);
     await sink.end('LIVE').catch(() => {});
-    console.log(`🟢 LIVE: ${basePreviewUrl} (deployment ${deploymentId})`);
+    console.log(`🟢 LIVE: ${smokeTargetUrl} (deployment ${deploymentId})`);
 
     // Post sticky PR comment AFTER sealing `end:LIVE` in Redis so GitHub API latency
     // never keeps the dashboard SSE log stream open in "Live tailing" state.
     await bestEffortPostStickyPrComment({
       deployment,
       status: 'LIVE',
+      previewUrl: smokeTargetUrl,
+      testedPath: repoConfig.smokePath,
       buildDurationMs,
       smokeResult,
       signal: ac.signal,
@@ -514,6 +546,8 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
       await bestEffortPostStickyPrComment({
         deployment,
         status: 'FAILED',
+        ...(publishedPreviewUrl ? { previewUrl: publishedPreviewUrl } : {}),
+        ...(configuredSmokePath ? { testedPath: configuredSmokePath } : {}),
         buildDurationMs,
         smokeResult,
         failureReason: reason,

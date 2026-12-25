@@ -170,3 +170,19 @@ void test('resolveBuildTargets supports separate context + dockerfile and blocks
     await rm(outsideDir, { recursive: true, force: true });
   }
 });
+
+void test('resolveBuildTargets falls back to sample-app only when no subpath was given', async () => {
+  const repoDir = await mkdtemp(join(tmpdir(), 'reapd-fallback-'));
+  try {
+    await mkdir(join(repoDir, 'sample-app'));
+    await writeFile(join(repoDir, 'sample-app', 'Dockerfile'), 'FROM scratch\n');
+    const fallback = await resolveBuildTargets({ contextDir: repoDir, nodeEnv: 'test' });
+    assert.ok(fallback.targetDir.endsWith('sample-app'));
+    await assert.rejects(
+      () => resolveBuildTargets({ contextDir: repoDir, subpath: '.', nodeEnv: 'test' }),
+      /No Dockerfile found/,
+    );
+  } finally {
+    await rm(repoDir, { recursive: true, force: true });
+  }
+});

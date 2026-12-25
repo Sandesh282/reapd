@@ -129,10 +129,10 @@ const HttpOriginPathSchema = z
   .max(MAX_PATH_LENGTH)
   .refine(
     // eslint-disable-next-line no-control-regex
-    (p) => p.startsWith('/') && !p.startsWith('//') && !/[\s\x00-\x1f\\]/.test(p),
+    (p) => p.startsWith('/') && !p.startsWith('//') && !/[\s\x00-\x1f\\|`<>]/.test(p),
     {
       message:
-        'Must start with a single "/" and must not contain whitespace, backslashes, control characters, or protocol-relative "//"',
+        'Must start with a single "/" and must not contain whitespace, backslashes, control characters, pipe/backtick/angle brackets, or protocol-relative "//"',
     },
   );
 
@@ -221,6 +221,31 @@ function parseCeilingNumber(
 }
 
 /**
+ * Parses the reconciler stuck-deployment fence threshold in minutes from environment
+ * variables (`REAPD_STUCK_THRESHOLD_MINUTES`, falling back to `REAPD_STUCK_BUILD_MINUTES`).
+ * Shared by both the worker ceiling validator and the desired-state reconciler so split-role
+ * services agree on the exact phase fence window.
+ */
+export function parseReapdStuckThresholdMinutes(
+  env: Record<string, string | undefined>,
+): number {
+  const primary = env['REAPD_STUCK_THRESHOLD_MINUTES']?.trim();
+  const legacy = env['REAPD_STUCK_BUILD_MINUTES']?.trim();
+  const envName = primary
+    ? 'REAPD_STUCK_THRESHOLD_MINUTES'
+    : legacy
+      ? 'REAPD_STUCK_BUILD_MINUTES'
+      : null;
+  const raw = primary || legacy;
+  if (!raw) return REAPD_DEFAULT_STUCK_BUILD_MINUTES;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(`Invalid ${envName}="${raw}": expected a number > 0`);
+  }
+  return parsed;
+}
+
+/**
  * Parses operator-defined host maximums from an environment map (`REAPD_MAX_*`).
  * Unset or blank variables use `DEFAULT_REAPD_HOST_CEILINGS`; set but invalid values
  * throw immediately so an operator typo (`REAPD_MAX_MEMORY_MB=1G` or `REAPD_MAX_CPUS=0,5`)
@@ -229,42 +254,25 @@ function parseCeilingNumber(
 export function parseReapdHostCeilings(
   env: Record<string, string | undefined>,
 ): ReapdHostCeilings {
-  const rawStuckMin = (
-    env['REAPD_STUCK_THRESHOLD_MINUTES'] ??
-    env['REAPD_STUCK_BUILD_MINUTES'] ??
-    ''
-  ).trim();
-  const parsedStuckMin = rawStuckMin ? Number(rawStuckMin) : Number.NaN;
-  const stuckMinutes =
-    Number.isFinite(parsedStuckMin) && parsedStuckMin > 0
-      ? parsedStuckMin
-      : REAPD_DEFAULT_STUCK_BUILD_MINUTES;
-  const maxAllowedBuildTimeoutSec = Math.max(
-    REAPD_MIN_BUILD_TIMEOUT_SEC,
-    Math.floor(stuckMinutes * 60) - REAPD_BUILD_TIMEOUT_MARGIN_SEC,
-  );
+  const stuckMinutes = parseReapdStuckThresholdMinutes(env);
+  const windowMinusMarginSec = Math.floor(stuckMinutes * 60) - REAPD_BUILD_TIMEOUT_MARGIN_SEC;
 
-  const rawMaxBuild = env['REAPD_MAX_BUILD_TIMEOUT_SEC'];
-  let maxBuildTimeoutSec: number;
-  if (rawMaxBuild?.trim()) {
-    maxBuildTimeoutSec = parseCeilingNumber(
-      'REAPD_MAX_BUILD_TIMEOUT_SEC',
-      rawMaxBuild,
-      DEFAULT_REAPD_HOST_CEILINGS.maxBuildTimeoutSec,
-      REAPD_MIN_BUILD_TIMEOUT_SEC,
-      true,
-    );
-    if (maxBuildTimeoutSec > maxAllowedBuildTimeoutSec) {
+  // The reconciler fences BUILDING and STARTING independently using `stuckMinutes`,
+  // so both build and health readiness ceilings must fit inside the fence window.
+  const parseTimeoutCeiling = (envName: string, fallback: number, floor: number): number => {
+    const maxAllowedSec = Math.max(floor, windowMinusMarginSec);
+    const raw = env[envName];
+    if (!raw?.trim()) {
+      return Math.min(fallback, maxAllowedSec);
+    }
+    const value = parseCeilingNumber(envName, raw, fallback, floor, true);
+    if (value > maxAllowedSec) {
       throw new Error(
-        `Invalid REAPD_MAX_BUILD_TIMEOUT_SEC="${rawMaxBuild.trim()}": must not exceed ${maxAllowedBuildTimeoutSec}s (reconciler stuck-build threshold ${stuckMinutes}m minus ${REAPD_BUILD_TIMEOUT_MARGIN_SEC}s lifecycle margin; raise REAPD_STUCK_THRESHOLD_MINUTES first)`,
+        `Invalid ${envName}="${raw.trim()}": must not exceed ${maxAllowedSec}s (reconciler stuck-build threshold ${stuckMinutes}m minus ${REAPD_BUILD_TIMEOUT_MARGIN_SEC}s lifecycle margin; raise REAPD_STUCK_THRESHOLD_MINUTES first)`,
       );
     }
-  } else {
-    maxBuildTimeoutSec = Math.min(
-      DEFAULT_REAPD_HOST_CEILINGS.maxBuildTimeoutSec,
-      maxAllowedBuildTimeoutSec,
-    );
-  }
+    return value;
+  };
 
   return {
     maxMemoryMb: parseCeilingNumber(
@@ -288,13 +296,15 @@ export function parseReapdHostCeilings(
       REAPD_MIN_PIDS,
       true,
     ),
-    maxBuildTimeoutSec,
-    maxHealthTimeoutSec: parseCeilingNumber(
+    maxBuildTimeoutSec: parseTimeoutCeiling(
+      'REAPD_MAX_BUILD_TIMEOUT_SEC',
+      DEFAULT_REAPD_HOST_CEILINGS.maxBuildTimeoutSec,
+      REAPD_MIN_BUILD_TIMEOUT_SEC,
+    ),
+    maxHealthTimeoutSec: parseTimeoutCeiling(
       'REAPD_MAX_HEALTH_TIMEOUT_SEC',
-      env['REAPD_MAX_HEALTH_TIMEOUT_SEC'],
       DEFAULT_REAPD_HOST_CEILINGS.maxHealthTimeoutSec,
       REAPD_MIN_HEALTH_TIMEOUT_SEC,
-      true,
     ),
   };
 }

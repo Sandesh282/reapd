@@ -32,6 +32,7 @@ export interface PrCommentSmokeSummary {
   durationMs: number;
   consoleErrorCount: number;
   failureMessage: string | null;
+  testedPath?: string;
 }
 
 export interface FormatPrCommentInput {
@@ -125,16 +126,18 @@ export function formatPrCommentMarkdown(input: FormatPrCommentInput): string {
   let smokeCell = '—';
   if (input.smoke) {
     const dur = formatDurationCell(input.smoke.durationMs);
+    const safePath = input.smoke.testedPath?.replace(/[`|\\]/g, '');
+    const pathSuffix = safePath && safePath !== '/' ? ` on \`${safePath}\`` : '';
     if (input.smoke.status === 'PASSED') {
-      smokeCell = `✅ \`PASSED\` (${dur}, 0 errors)`;
+      smokeCell = `✅ \`PASSED\`${pathSuffix} (${dur}, 0 errors)`;
     } else if (input.smoke.status === 'SKIPPED') {
-      smokeCell = `⚪ \`SKIPPED\``;
+      smokeCell = `⚪ \`SKIPPED\`${pathSuffix}`;
     } else {
       const errSuffix =
         input.smoke.consoleErrorCount > 0
           ? `, ${input.smoke.consoleErrorCount} error${input.smoke.consoleErrorCount === 1 ? '' : 's'}`
           : '';
-      smokeCell = `❌ \`${input.smoke.status}\` (${dur}${errSuffix})`;
+      smokeCell = `❌ \`${input.smoke.status}\`${pathSuffix} (${dur}${errSuffix})`;
     }
   }
 

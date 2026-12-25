@@ -252,7 +252,7 @@ Key variables:
 | `REAPD_MAX_CPUS` | Host ceiling for `reapd.json` `resources.cpus` (default `2`, capped to host CPU count) |
 | `REAPD_MAX_PIDS` | Host ceiling for `reapd.json` `resources.pids` (default `512`) |
 | `REAPD_MAX_BUILD_TIMEOUT_SEC` | Host ceiling for `reapd.json` `buildTimeoutSec` (default `900`, must fit inside reconciler stuck window) |
-| `REAPD_MAX_HEALTH_TIMEOUT_SEC` | Host ceiling for `reapd.json` `healthTimeoutSec` (default `120`) |
+| `REAPD_MAX_HEALTH_TIMEOUT_SEC` | Host ceiling for `reapd.json` `healthTimeoutSec` (default `120`, must fit inside reconciler stuck window) |
 
 ### Per-Repository Manifest (`reapd.json`)
 
@@ -277,7 +277,7 @@ Target repositories can optionally commit a `reapd.json` at the repository root 
 }
 ```
 
-Both `dockerfile` and `context` resolve relative to the **repository root** (matching `docker build --file docker/Dockerfile.web services/web`). When omitted, defaults are `./Dockerfile`, context `.`, port `3000`, `GET /health` (`30s`), `300s` build timeout, `512 MB` RAM (zero swap), `0.5 vCPU`, `100` PIDs, and smoke path `/`.
+`context` and an explicit `dockerfile` resolve relative to the **repository root** (matching `docker build --file docker/Dockerfile.web services/web`). When `dockerfile` is omitted, reapd uses `<context>/Dockerfile`. Other defaults are context `.`, port `3000`, `GET /health` (`30s`), `300s` build timeout, `512 MB` RAM (zero swap), `0.5 vCPU`, `100` PIDs, and smoke path `/`.
 
 ### 3. Start the infrastructure
 

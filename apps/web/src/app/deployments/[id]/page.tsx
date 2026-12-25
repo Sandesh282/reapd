@@ -180,7 +180,11 @@ export default function DeploymentDetailPage(): React.ReactElement {
                           : 'failed'
                     }`}
                   >
-                    {deployment.testRun.status} ({formatDurationMs(deployment.testRun.durationMs)}
+                    {deployment.testRun.status} (
+                    {deployment.testRun.testedPath && deployment.testRun.testedPath !== '/'
+                      ? `${deployment.testRun.testedPath} · `
+                      : ''}
+                    {formatDurationMs(deployment.testRun.durationMs)}
                     {deployment.testRun.consoleErrorCount > 0
                       ? ` · ${deployment.testRun.consoleErrorCount} error${
                           deployment.testRun.consoleErrorCount === 1 ? '' : 's'
