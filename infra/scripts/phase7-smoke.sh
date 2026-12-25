@@ -427,10 +427,14 @@ if [[ "$(uname -s)" == "Linux" ]]; then
 
   # Ensure isolated build network exists before applying firewall rules (mandatory in apply-network-isolation.sh)
   if ! docker network inspect "$BUILD_SMOKE_NET" >/dev/null 2>&1; then
-    docker network create --driver bridge -o com.docker.network.bridge.name=br-reapd-build --subnet 172.31.0.0/24 "$BUILD_SMOKE_NET" >/dev/null
+    docker network create --driver bridge -o com.docker.network.bridge.name=br-reapd-build --subnet 172.31.0.0/24 --gateway 172.31.0.1 "$BUILD_SMOKE_NET" >/dev/null
     BUILD_NET_CREATED="1"
   fi
   BUILD_GW_IP="$(docker network inspect "$BUILD_SMOKE_NET" --format '{{(index .IPAM.Config 0).Gateway}}')"
+  if [[ -z "$BUILD_GW_IP" ]]; then
+    echo "❌ FAIL: could not determine gateway IP for $BUILD_SMOKE_NET"
+    exit 1
+  fi
 
   # Prove targets ARE reachable before isolation so post-isolation assertions are non-vacuous:
   # 1. Preview baselines (on reapd-preview-edge)
@@ -445,7 +449,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
       const s = net.connect({ host, port, timeout: 1500 });
       s.on('connect', () => { s.destroy(); resolve(); });
       s.on('timeout', () => { s.destroy(); reject(new Error(name + ' timed out from control-internal')); });
-      s.on('error', (e) => reject(new Error(name + ' error from control-internal: ' + e.message)));
+      s.on('error', (e) => reject(new Error(name + ' error from control-internal: ' + (e.code || e.message || String(e)))));
     }))).catch((e) => { console.error(e.message); process.exit(1); });
   "
   echo "   🔓 Pre-isolation baseline confirmed listeners up on control-internal: postgres ($PG_CTRL_IP:5432), socket-proxy ($SP_CTRL_IP:2375)"
@@ -453,8 +457,8 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     const net = require('node:net');
     const s = net.connect({ host: '$BUILD_GW_IP', port: $HOST_PROBE_PORT, timeout: 1500 });
     s.on('connect', () => { s.destroy(); process.exit(0); });
-    s.on('timeout', () => { s.destroy(); console.error('build host-gateway timed out before --apply'); process.exit(1); });
-    s.on('error', (e) => { console.error('build host-gateway error before --apply: ' + e.message); process.exit(1); });
+    s.on('timeout', () => { s.destroy(); console.error('build host-gateway ($BUILD_GW_IP:$HOST_PROBE_PORT) timed out before --apply'); process.exit(1); });
+    s.on('error', (e) => { console.error('build host-gateway ($BUILD_GW_IP:$HOST_PROBE_PORT) error before --apply: ' + (e.code || e.message || String(e))); process.exit(1); });
   "
   echo "   🔓 Pre-isolation baseline confirmed reachable from $BUILD_SMOKE_NET: host gateway ($BUILD_GW_IP:$HOST_PROBE_PORT)"
 fi
