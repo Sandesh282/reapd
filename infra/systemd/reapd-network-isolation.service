@@ -8,7 +8,7 @@
 
 [Unit]
 Description=Apply reapd DOCKER-USER and INPUT network isolation rules
-After=docker.service network-online.target
+After=apparmor.service docker.service network-online.target
 Requires=docker.service
 PartOf=docker.service
 Wants=network-online.target
@@ -16,6 +16,8 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+# Ensure the named `reapd-buildkit` AppArmor profile is installed and loaded on boot
+ExecStartPre=/opt/reapd/infra/scripts/load-buildkit-apparmor.sh --apply
 # Wait up to 60s on boot for Docker's `restart: unless-stopped` to bring up `reapd-traefik`
 # on `reapd-preview-edge`, then apply and verify the firewall chains.
 ExecStart=/usr/bin/env bash -c 'for _ in $(seq 1 30); do /opt/reapd/infra/scripts/apply-network-isolation.sh --apply && /opt/reapd/infra/scripts/apply-network-isolation.sh --check && exit 0; sleep 2; done; exit 1'

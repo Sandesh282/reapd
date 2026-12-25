@@ -1,10 +1,12 @@
 # infra/buildkit/buildkitd.toml
 # Hardened BuildKit daemon configuration for isolated Dockerfile RUN execution (Issue #36).
 #
-# Security invariants:
+# Security & resource notes:
 #   - `insecure-entitlements` stays empty: `network.host` and `security.insecure` are disabled,
 #     so hostile PR Dockerfiles using `RUN --network=host` or `RUN --security=insecure` fail closed.
-#   - Worker parallelism and GC storage are bounded to limit build-time resource exhaustion.
+#   - `gckeepstorage` configures periodic cache garbage collection ONLY — it is NOT a hard disk
+#     quota. A single build step can still exceed `gckeepstorage` before GC runs; a hard disk cap
+#     requires a size-bounded filesystem or volume quota on `/home/user/.local/share/buildkit`.
 
 debug = false
 insecure-entitlements = []

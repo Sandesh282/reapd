@@ -269,6 +269,7 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
           ...(effectiveSubpath ? { subpath: effectiveSubpath } : {}),
           ...(effectiveDockerfile ? { dockerfile: effectiveDockerfile } : {}),
           buildTimeoutMs: repoConfig.buildTimeoutMs,
+          cacheNamespace: `${owner}/${name}`,
           imageTag,
           deploymentId,
           subdomain,

@@ -87,6 +87,7 @@ void test('buildDockerArgs constructs isolated buildx remote args and --network 
   const prodOfflineArgs = buildDockerArgs({
     builderName: 'reapd-isolated-buildkit',
     buildNetwork: 'none',
+    cacheNamespace: 'Sandesh282/reapd',
     imageTag: 'reapd-pr-2:g1-abcdef0',
     deploymentId: 'dep-2',
     subdomain: 'pr-2',
@@ -101,6 +102,8 @@ void test('buildDockerArgs constructs isolated buildx remote args and --network 
     '--progress=plain',
     '--network',
     'none',
+    '--build-arg',
+    'BUILDKIT_CACHE_MOUNT_NS=Sandesh282/reapd',
     '--tag',
     'reapd-pr-2:g1-abcdef0',
     '--label',
@@ -112,4 +115,16 @@ void test('buildDockerArgs constructs isolated buildx remote args and --network 
     '/tmp/repo',
   ]);
   assert.ok(!prodOfflineArgs.includes('--allow'));
+
+  assert.throws(
+    () =>
+      buildDockerArgs({
+        buildNetwork: 'default',
+        cacheNamespace: 'bad ns;rm -rf /',
+        imageTag: 'reapd-pr-3:g1-abcdef0',
+        deploymentId: 'dep-3',
+        targetDir: '/tmp/repo',
+      }),
+    /Invalid cacheNamespace/,
+  );
 });

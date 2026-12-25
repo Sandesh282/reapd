@@ -1,0 +1,16 @@
+# infra/apparmor/reapd-buildkit
+# Named AppArmor profile for the rootless `reapd-buildkit` container on Ubuntu 24.04+.
+#
+# Grants `userns` specifically to `reapd-buildkit` so `rootlesskit` can create unprivileged
+# user namespaces while `kernel.apparmor_restrict_unprivileged_userns=1` stays enabled host-wide.
+#
+# SECURITY BOUNDARY:
+#   Because this profile uses `flags=(attach_disconnected,mediate_deleted,unconfined)`, it
+#   grants `userns` and does NOT otherwise confine the `reapd-buildkit` container.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile reapd-buildkit flags=(attach_disconnected,mediate_deleted,unconfined) {
+  userns,
+}

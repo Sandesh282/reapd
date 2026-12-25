@@ -89,6 +89,10 @@ elif [[ -n "$EFFECTIVE_KEY_PATH" ]]; then
   fi
 fi
 
+echo "🛡️  [prod-up] Loading and verifying BuildKit AppArmor profile..."
+bash "$ROOT/infra/scripts/load-buildkit-apparmor.sh" --apply
+bash "$ROOT/infra/scripts/load-buildkit-apparmor.sh" --check
+
 echo "🚀 [prod-up] Starting core infrastructure (socket-proxy, traefik, postgres, redis, buildkit)..."
 docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d --wait socket-proxy traefik postgres redis buildkit
 
@@ -120,8 +124,8 @@ elif [[ "$SCHEMA_COUNT" != "8" ]]; then
 fi
 
 echo "🔒 [prod-up] Applying and verifying host network isolation..."
-REAPD_REQUIRE_BUILD_NETWORK=1 bash "$ROOT/infra/scripts/apply-network-isolation.sh" --apply
-REAPD_REQUIRE_BUILD_NETWORK=1 bash "$ROOT/infra/scripts/apply-network-isolation.sh" --check
+bash "$ROOT/infra/scripts/apply-network-isolation.sh" --apply
+bash "$ROOT/infra/scripts/apply-network-isolation.sh" --check
 
 echo "🚀 [prod-up] Starting control-plane and execution-plane services..."
 docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d "$@"

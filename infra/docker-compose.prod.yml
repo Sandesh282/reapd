@@ -111,22 +111,30 @@ services:
   # with zero host ports and zero attachment to `control-internal` or `preview-edge`.
   # The worker connects solely over the shared Unix socket volume (`buildkit_sock`) and
   # loads finished images into Docker via `socket-proxy` (`docker buildx build --load`).
-  # NOTE: Rootless BuildKit requires `seccomp=unconfined` + `apparmor=unconfined` to create
-  # user/mount namespaces for `RUN` steps (especially on Ubuntu 24.04). This provides
-  # network and cgroup isolation for `RUN` steps — not gVisor `runsc` kernel isolation.
+  #
+  # Security & resource caveats:
+  #   - `apparmor=reapd-buildkit` (loaded by `infra/scripts/load-buildkit-apparmor.sh`) grants
+  #     `userns` only to this container so `kernel.apparmor_restrict_unprivileged_userns=1` stays
+  #     enabled host-wide on Ubuntu 24.04, and does NOT otherwise confine the container.
+  #   - `seccomp=unconfined` and `systempaths=unconfined` are required by rootless BuildKit;
+  #     this provides network and cgroup isolation for `RUN` steps, NOT gVisor `runsc` kernel isolation.
+  #   - `mem_limit`, `memswap_limit`, `cpus`, and `pids_limit` are SHARED across all concurrent
+  #     builds (`max-parallelism = 2`), not per-PR ceilings.
+  #   - BuildKit GC (`gckeepstorage` in `buildkitd.toml`) cleans cache periodically and is NOT
+  #     a hard disk quota.
   buildkit:
-    image: moby/buildkit:v0.20.2-rootless
+    image: moby/buildkit:v0.35.2-rootless@sha256:0d706fe3ed5604c894881c3c2b15a15f786f90520c3e40d3954b93c03db52585
     container_name: reapd-buildkit
     restart: unless-stopped
     security_opt:
       - seccomp=unconfined
-      - apparmor=unconfined
+      - systempaths=unconfined
+      - apparmor=reapd-buildkit
     mem_limit: ${REAPD_BUILDKIT_MEMORY_MB:-2048}m
     memswap_limit: ${REAPD_BUILDKIT_MEMORY_MB:-2048}m
     cpus: ${REAPD_BUILDKIT_CPUS:-2}
     pids_limit: ${REAPD_BUILDKIT_PIDS:-512}
     command:
-      - --oci-worker-no-process-sandbox=false
       - --config
       - /etc/buildkit/buildkitd.toml
     volumes:
