@@ -166,8 +166,9 @@ networks:
   preview-edge:
     name: reapd-preview-edge
     driver: bridge
-    # NOTE: enable_icc=false is deferred to Phase 7. With icc disabled on a shared
-    # bridge, Traefik (same bridge) also cannot reach preview containers, so the
-    # PRD's isolation design needs revisiting (e.g. per-PR networks that Traefik joins,
-    # or DOCKER-USER rules that allow only Traefik -> previews).
+    driver_opts:
+      com.docker.network.bridge.name: br-reapd-edge
+    # NOTE: Linux network isolation (allowing Traefik -> preview while dropping
+    # preview <-> preview and preview -> host/control-internal traffic) is enforced
+    # via DOCKER-USER + INPUT rules in `infra/scripts/apply-network-isolation.sh`.
 

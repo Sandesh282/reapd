@@ -1,0 +1,26 @@
+# infra/systemd/reapd-network-isolation.service
+# Reboot-persistent host firewall provisioning for `reapd-preview-edge`.
+#
+# Install on Linux production hosts (adjust /opt/reapd if deployed elsewhere):
+#   sudo cp infra/systemd/reapd-network-isolation.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now reapd-network-isolation.service
+
+[Unit]
+Description=Apply reapd DOCKER-USER and INPUT network isolation rules
+After=docker.service network-online.target
+Requires=docker.service
+PartOf=docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Wait up to 60s on boot for Docker's `restart: unless-stopped` to bring up `reapd-traefik`
+# on `reapd-preview-edge`, then apply and verify the firewall chains.
+ExecStart=/usr/bin/env bash -c 'for _ in $(seq 1 30); do /opt/reapd/infra/scripts/apply-network-isolation.sh --apply && /opt/reapd/infra/scripts/apply-network-isolation.sh --check && exit 0; sleep 2; done; exit 1'
+# Revoke the intake marker on stop while keeping firewall chains in place for any still-running preview containers
+ExecStop=/opt/reapd/infra/scripts/apply-network-isolation.sh --revoke
+
+[Install]
+WantedBy=multi-user.target

@@ -31,6 +31,33 @@ export interface CreatePreviewContainerOptions {
   appPort?: number;
   /** Environment variables to inject */
   env?: Record<string, string>;
+  /**
+   * Optional OCI runtime override (e.g. `'runsc'` for gVisor in Phase 7).
+   * Defaults to `process.env.REAPD_CONTAINER_RUNTIME` when set, or Docker's
+   * default runtime (`runc`) when unset/empty.
+   */
+  runtime?: string;
+}
+
+const VALID_RUNTIME_PATTERN = /^[a-zA-Z0-9._-]+$/;
+
+/**
+ * Resolves the OCI runtime to pass to `HostConfig.Runtime`.
+ * Returns `undefined` when neither `explicitRuntime` nor `REAPD_CONTAINER_RUNTIME`
+ * is set so local macOS / Docker Desktop development uses the default runtime.
+ */
+export function resolveContainerRuntime(
+  explicitRuntime?: string,
+  env: NodeJS.ProcessEnv = process.env
+): string | undefined {
+  const raw = (explicitRuntime ?? env['REAPD_CONTAINER_RUNTIME'] ?? '').trim();
+  if (!raw) return undefined;
+  if (!VALID_RUNTIME_PATTERN.test(raw)) {
+    throw new Error(
+      `Invalid container runtime "${raw}": must match /^[a-zA-Z0-9._-]+$/ (e.g. "runsc" or "runc")`
+    );
+  }
+  return raw;
 }
 
 export interface ContainerInfo {
@@ -77,6 +104,7 @@ export async function createPreviewContainer(
   const envArray = Object.entries(opts.env ?? {}).map(
     ([k, v]) => `${k}=${v}`
   );
+  const runtime = resolveContainerRuntime(opts.runtime);
 
   const container = await docker.createContainer({
     name: containerName,
@@ -101,9 +129,10 @@ export async function createPreviewContainer(
       MemorySwap: MEMORY_LIMIT,    // swap = memory → zero disk thrashing
       NanoCpus: NANO_CPU_LIMIT,
       PidsLimit: PIDS_LIMIT,
-      // ── Capability hardening ───────────────────────────────────────────
+      // ── Capability & syscall hardening ─────────────────────────────────
       CapDrop: ['ALL'],
       SecurityOpt: ['no-new-privileges:true'],
+      ...(runtime ? { Runtime: runtime } : {}),
       // ── Log driver ────────────────────────────────────────────────────
       LogConfig: {
         Type: 'json-file',
@@ -299,9 +328,30 @@ export async function listManagedImages(
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /**
+ * Decides where a `localhost` / `*.localhost` health-check hostname should resolve.
+ *
+ * - Returns `{ address: '127.0.0.1' }` by default (host-run worker; Traefik publishes on loopback).
+ * - Returns `{ hostname: <REAPD_TRAEFIK_HOST> }` when the worker runs inside a container, where
+ *   `127.0.0.1:443` is the worker itself and Traefik must be reached by its compose service name.
+ * - Returns `null` for any other hostname so normal DNS resolution applies.
+ */
+export function resolvePreviewIngressTarget(
+  hostname: string,
+  env: NodeJS.ProcessEnv = process.env
+): { address: '127.0.0.1' } | { hostname: string } | null {
+  if (hostname !== 'localhost' && !hostname.endsWith('.localhost')) return null;
+  const traefikHost = env['REAPD_TRAEFIK_HOST']?.trim();
+  if (traefikHost && traefikHost !== '127.0.0.1' && traefikHost !== 'localhost') {
+    return { hostname: traefikHost };
+  }
+  return { address: '127.0.0.1' };
+}
+
+/**
  * Performs an HTTP(S) GET probe with RFC 6761 `*.localhost` → `127.0.0.1` resolution
  * (macOS `getaddrinfo` does not resolve `*.preview.localhost` in Node by default,
  * whereas `curl` and browsers have built-in RFC 6761 special-use domain handling).
+ * When `REAPD_TRAEFIK_HOST` is set, `*.localhost` resolves to that host instead.
  */
 function probeHttpStatus(
   targetUrl: string,
@@ -320,11 +370,16 @@ function probeHttpStatus(
         timeout: timeoutMs,
         signal,
         lookup: (hostname, options, cb) => {
-          if (hostname === 'localhost' || hostname.endsWith('.localhost')) {
+          const target = resolvePreviewIngressTarget(hostname);
+          if (target && 'hostname' in target) {
+            dnsLookup(target.hostname, options, cb);
+            return;
+          }
+          if (target) {
             if (typeof options === 'object' && options !== null && options.all) {
-              cb(null, [{ address: '127.0.0.1', family: 4 }]);
+              cb(null, [{ address: target.address, family: 4 }]);
             } else {
-              cb(null, '127.0.0.1', 4);
+              cb(null, target.address, 4);
             }
             return;
           }

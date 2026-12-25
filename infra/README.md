@@ -50,6 +50,28 @@ This stack is **dev-only and not hardened for untrusted PR code**.
 
 ### Networks
 
-- `control-internal` — Fastify API, Worker, PostgreSQL, Redis. Isolated from preview containers.
-- `preview-edge` — Traefik, preview containers, Playwright runner. `icc=false` disables inter-container comms.
+- `control-internal` — Fastify API, Worker, Reconciler, PostgreSQL, Redis, Socket Proxy. Isolated from preview containers.
+- `preview-edge` (`br-reapd-edge`) — Traefik and preview containers. Lateral (`preview <-> preview`), `preview -> host`, and `preview -> private/control-internal` traffic is dropped on Linux by `infra/scripts/apply-network-isolation.sh` (`DOCKER-USER` + `INPUT` chains).
+
+### Production Deployment & Host Firewall Persistence (Linux)
+
+Docker Compose (`infra/docker-compose.prod.yml`) cannot configure or persist host `iptables` rules on its own. **Do not** start the production stack with raw `docker compose up` alone, or preview containers will be able to communicate laterally until firewall rules are applied.
+
+1. **Start the production stack via `infra/scripts/prod-up.sh`** (boots `traefik`/`postgres`/`redis`/`socket-proxy`, applies and verifies `apply-network-isolation.sh --check`, and fails closed before starting `api`/`worker` if isolation is not active):
+   ```bash
+   bash infra/scripts/prod-up.sh
+   ```
+2. **Persist firewall rules across host reboots (and continuously re-verify every 30s)** with the bundled systemd units (adjust `/opt/reapd` in the unit files if deployed elsewhere):
+   ```bash
+   sudo cp infra/systemd/reapd-network-isolation.service /etc/systemd/system/
+   sudo cp infra/systemd/reapd-network-check.service infra/systemd/reapd-network-check.timer /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now reapd-network-isolation.service reapd-network-check.timer
+   ```
+   `apply-network-isolation.sh` atomically swaps the `REAPD-EDGE-FWD` and `REAPD-EDGE-IN` chains via `iptables-restore --noflush`, requires `net.bridge.bridge-nf-call-iptables=1`, and writes `/run/reapd/isolation-ok` only when full chain verification passes. In production (`REAPD_ISOLATION_MARKER=/run/reapd/isolation-ok`), `reapd-worker` starts paused and refuses to consume or boot preview containers whenever that marker is absent.
+3. **Verify isolation at any time:**
+   ```bash
+   bash infra/scripts/apply-network-isolation.sh --check
+   ```
+   `infra/docker-compose.prod.yml` pins `reapd-traefik` to a static IP (`${REAPD_TRAEFIK_EDGE_IP:-172.30.0.2}` on `${REAPD_PREVIEW_EDGE_SUBNET:-172.30.0.0/24}`) and mounts `infra/traefik/traefik.prod.yml` (which disables `api.dashboard` and `api.insecure`) so Traefik's firewall allow rule remains valid across container restarts and no unauthenticated Traefik API is exposed on `reapd-preview-edge`.
 

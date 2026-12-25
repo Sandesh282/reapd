@@ -193,13 +193,21 @@ export function isAllowedSmokeRequestUrl(reqUrl: string, previewOrigin: string):
   return true;
 }
 
+/** Parses `REAPD_SMOKE_REQUIRED` (`'1'` or `'true'`, case-insensitive). */
+export function isSmokeRequiredEnv(
+  raw: string | undefined = process.env['REAPD_SMOKE_REQUIRED'],
+): boolean {
+  const normalized = (raw ?? '').trim().toLowerCase();
+  return normalized === '1' || normalized === 'true';
+}
+
 /**
  * Determines whether a smoke test status should fail the deployment and trigger rollback.
- * When `smokeRequired` is true (`REAPD_SMOKE_REQUIRED=1`), `SKIPPED` also fails closed.
+ * When `smokeRequired` is true (`REAPD_SMOKE_REQUIRED=1` or `true`), `SKIPPED` also fails closed.
  */
 export function shouldFailSmoke(
   status: TestRunStatus,
-  smokeRequired: boolean = process.env['REAPD_SMOKE_REQUIRED'] === '1',
+  smokeRequired: boolean = isSmokeRequiredEnv(),
 ): boolean {
   return (
     status === 'FAILED' ||
