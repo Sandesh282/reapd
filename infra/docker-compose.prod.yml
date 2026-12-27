@@ -120,8 +120,9 @@ services:
   #     this provides network and cgroup isolation for `RUN` steps, NOT gVisor `runsc` kernel isolation.
   #   - `mem_limit`, `memswap_limit`, `cpus`, and `pids_limit` are SHARED across all concurrent
   #     builds (`max-parallelism = 2`), not per-PR ceilings.
-  #   - BuildKit GC (`gckeepstorage` in `buildkitd.toml`) cleans cache periodically and is NOT
-  #     a hard disk quota.
+  #   - BuildKit GC (`reservedSpace = "2GB"` and `maxUsedSpace = "10GB"` in `buildkitd.toml`)
+  #     reclaims cache above `maxUsedSpace` during garbage collection and is NOT a hard in-flight
+  #     disk quota.
   buildkit:
     image: moby/buildkit:v0.35.2-rootless@sha256:0d706fe3ed5604c894881c3c2b15a15f786f90520c3e40d3954b93c03db52585
     container_name: reapd-buildkit
@@ -353,5 +354,5 @@ networks:
       com.docker.network.bridge.name: br-reapd-build
     ipam:
       config:
-        - subnet: ${REAPD_BUILD_NET_SUBNET:-172.31.0.0/24}
+        - subnet: ${REAPD_BUILD_NET_SUBNET:-172.30.1.0/24}
 

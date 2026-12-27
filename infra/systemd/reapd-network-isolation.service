@@ -16,8 +16,10 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-# Ensure the named `reapd-buildkit` AppArmor profile is installed and loaded on boot
-ExecStartPre=/opt/reapd/infra/scripts/load-buildkit-apparmor.sh --apply
+# Best-effort AppArmor load (`-` prefix) so an AppArmor failure never blocks ExecStart from
+# applying DOCKER-USER + INPUT firewall rules for restarting preview containers; if the profile
+# failed to load, `reapd-buildkit` will fail closed on start until AppArmor is fixed.
+ExecStartPre=-/opt/reapd/infra/scripts/load-buildkit-apparmor.sh --apply
 # Wait up to 60s on boot for Docker's `restart: unless-stopped` to bring up `reapd-traefik`
 # on `reapd-preview-edge`, then apply and verify the firewall chains.
 ExecStart=/usr/bin/env bash -c 'for _ in $(seq 1 30); do /opt/reapd/infra/scripts/apply-network-isolation.sh --apply && /opt/reapd/infra/scripts/apply-network-isolation.sh --check && exit 0; sleep 2; done; exit 1'

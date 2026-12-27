@@ -4,11 +4,13 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { AbortError } from '@reapd/docker-client';
 import {
   buildDockerArgs,
   buildDockerImage,
   parseBuildkitHost,
   parseBuildNetworkMode,
+  PINNED_BUILDKIT_SYNTAX,
 } from './image-builder.js';
 import type { RunProcessOptions } from './run-process.js';
 
@@ -28,7 +30,7 @@ void test('parseBuildNetworkMode allows default/none and fails closed on host or
   }
 });
 
-void test('parseBuildkitHost requires an isolated endpoint in production and validates endpoint format', () => {
+void test('parseBuildkitHost requires unix:// in production and rejects tcp:// in production', () => {
   assert.equal(parseBuildkitHost({ NODE_ENV: 'development' }), undefined);
   assert.equal(parseBuildkitHost({}), undefined);
 
@@ -40,13 +42,23 @@ void test('parseBuildkitHost requires an isolated endpoint in production and val
   assert.equal(
     parseBuildkitHost({
       NODE_ENV: 'production',
-      REAPD_BUILDKIT_HOST: 'unix:///run/buildkit/buildkitd.sock',
+      REAPD_BUILDKIT_HOST: 'unix:///run/user/1000/buildkit/buildkitd.sock',
     }),
-    'unix:///run/buildkit/buildkitd.sock',
+    'unix:///run/user/1000/buildkit/buildkitd.sock',
+  );
+
+  // Unauthenticated tcp:// is disallowed in production, allowed only in non-production
+  assert.throws(
+    () =>
+      parseBuildkitHost({
+        NODE_ENV: 'production',
+        REAPD_BUILDKIT_HOST: 'tcp://buildkit:1234',
+      }),
+    /production requires a unix:\/\/\/ socket endpoint/,
   );
   assert.equal(
     parseBuildkitHost({
-      NODE_ENV: 'production',
+      NODE_ENV: 'development',
       REAPD_BUILDKIT_HOST: 'tcp://buildkit:1234',
     }),
     'tcp://buildkit:1234',
@@ -66,7 +78,7 @@ void test('parseBuildkitHost requires an isolated endpoint in production and val
   }
 });
 
-void test('buildDockerArgs passes --file on both docker build and buildx remote paths without --allow', () => {
+void test('buildDockerArgs forces BUILDKIT_SYNTAX=dockerfile.v0 on remote builder and accepts 140-char repo cache namespaces', () => {
   const devArgs = buildDockerArgs({
     buildNetwork: 'default',
     dockerfilePath: '/tmp/repo/docker/Dockerfile.web',
@@ -92,11 +104,15 @@ void test('buildDockerArgs passes --file on both docker build and buildx remote 
   ]);
   assert.ok(!devArgs.includes('--allow'));
 
+  // Max-length GitHub owner/repo (39 + 1 + 100 = 140 chars) must be accepted (up to 256)
+  const longRepoNs = `${'a'.repeat(39)}/${'b'.repeat(100)}`;
+  assert.equal(longRepoNs.length, 140);
+
   const prodOfflineArgs = buildDockerArgs({
     builderName: 'reapd-isolated-buildkit',
     buildNetwork: 'none',
     dockerfilePath: '/tmp/repo/docker/Dockerfile.web',
-    cacheNamespace: 'Sandesh282/reapd',
+    cacheNamespace: longRepoNs,
     imageTag: 'reapd-pr-2:g1-abcdef0',
     deploymentId: 'dep-2',
     subdomain: 'pr-2',
@@ -114,7 +130,9 @@ void test('buildDockerArgs passes --file on both docker build and buildx remote 
     '--file',
     '/tmp/repo/docker/Dockerfile.web',
     '--build-arg',
-    'BUILDKIT_CACHE_MOUNT_NS=Sandesh282/reapd',
+    `BUILDKIT_SYNTAX=${PINNED_BUILDKIT_SYNTAX}`,
+    '--build-arg',
+    `BUILDKIT_CACHE_MOUNT_NS=${longRepoNs}`,
     '--tag',
     'reapd-pr-2:g1-abcdef0',
     '--label',
@@ -125,23 +143,26 @@ void test('buildDockerArgs passes --file on both docker build and buildx remote 
     'reapd.subdomain=pr-2',
     '/tmp/repo/services/web',
   ]);
+  assert.equal(PINNED_BUILDKIT_SYNTAX, 'dockerfile.v0');
   assert.ok(!prodOfflineArgs.includes('--allow'));
 
-  assert.throws(
-    () =>
-      buildDockerArgs({
-        buildNetwork: 'default',
-        dockerfilePath: '/tmp/repo/Dockerfile',
-        cacheNamespace: 'bad ns;rm -rf /',
-        imageTag: 'reapd-pr-3:g1-abcdef0',
-        deploymentId: 'dep-3',
-        targetDir: '/tmp/repo',
-      }),
-    /Invalid cacheNamespace/,
-  );
+  for (const badNs of ['bad ns;rm -rf /', 'a'.repeat(257)]) {
+    assert.throws(
+      () =>
+        buildDockerArgs({
+          buildNetwork: 'default',
+          dockerfilePath: '/tmp/repo/Dockerfile',
+          cacheNamespace: badNs,
+          imageTag: 'reapd-pr-3:g1-abcdef0',
+          deploymentId: 'dep-3',
+          targetDir: '/tmp/repo',
+        }),
+      /Invalid cacheNamespace/,
+    );
+  }
 });
 
-void test('buildDockerImage passes resolved --file and enforces buildTimeoutMs on the buildx remote path', async () => {
+void test('buildDockerImage passes resolved --file, BUILDKIT_SYNTAX, and enforces buildTimeoutMs on the buildx remote path', async () => {
   const repoDir = await mkdtemp(join(tmpdir(), 'reapd-buildx-test-'));
   const prevBuildkitHost = process.env['REAPD_BUILDKIT_HOST'];
   const prevBuildNet = process.env['REAPD_BUILD_NETWORK'];
@@ -225,7 +246,114 @@ void test('buildDockerImage passes resolved --file and enforces buildTimeoutMs o
     assert.equal(buildArgs[buildArgs.length - 1], resolvedContextDir);
     assert.ok(buildArgs.includes('--network'));
     assert.equal(buildArgs[buildArgs.indexOf('--network') + 1], 'none');
+    assert.ok(buildArgs.includes('BUILDKIT_SYNTAX=dockerfile.v0'));
     assert.ok(buildArgs.includes('BUILDKIT_CACHE_MOUNT_NS=Sandesh282/reapd'));
+  } finally {
+    if (prevBuildkitHost === undefined) delete process.env['REAPD_BUILDKIT_HOST'];
+    else process.env['REAPD_BUILDKIT_HOST'] = prevBuildkitHost;
+    if (prevBuildNet === undefined) delete process.env['REAPD_BUILD_NETWORK'];
+    else process.env['REAPD_BUILD_NETWORK'] = prevBuildNet;
+    await rm(repoDir, { recursive: true, force: true });
+  }
+});
+
+void test('ensureRemoteBuilder isolates caller abort and build timeout from concurrent jobs waiting on setup', async () => {
+  const repoDir = await mkdtemp(join(tmpdir(), 'reapd-buildx-concurrent-'));
+  const prevBuildkitHost = process.env['REAPD_BUILDKIT_HOST'];
+  const prevBuildNet = process.env['REAPD_BUILD_NETWORK'];
+  try {
+    await writeFile(join(repoDir, 'Dockerfile'), 'FROM scratch\n');
+    process.env['REAPD_BUILDKIT_HOST'] = 'unix:///run/buildkit/unit-test-concurrent-setup.sock';
+    process.env['REAPD_BUILD_NETWORK'] = 'default';
+
+    let releaseCreate!: () => void;
+    let createStartedResolve!: () => void;
+    const createStarted = new Promise<void>((r) => {
+      createStartedResolve = r;
+    });
+    let createCalls = 0;
+    let buildCalls = 0;
+
+    const fakeRunProcess = async (call: RunProcessOptions): Promise<void> => {
+      if (call.args[0] === 'buildx' && call.args[1] === 'inspect') {
+        throw new Error('no builder');
+      }
+      if (call.args[0] === 'buildx' && call.args[1] === 'create') {
+        createCalls += 1;
+        createStartedResolve();
+        await new Promise<void>((resolve, reject) => {
+          const keepAlive = setTimeout(() => {}, 5_000);
+          releaseCreate = () => {
+            clearTimeout(keepAlive);
+            resolve();
+          };
+          call.signal.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(keepAlive);
+              reject(new AbortError('setup signal unexpectedly aborted'));
+            },
+            { once: true },
+          );
+        });
+        return;
+      }
+      buildCalls += 1;
+    };
+
+    // Job 1: cancelled via its own AbortController while setup is in flight -> must reject with AbortError
+    const ac1 = new AbortController();
+    const job1 = buildDockerImage({
+      contextDir: repoDir,
+      imageTag: 'reapd-pr-101:g1-abcdef0',
+      deploymentId: 'dep-101',
+      signal: ac1.signal,
+      runProcessImpl: fakeRunProcess,
+    });
+
+    await createStarted;
+
+    // Job 2: hits its own short buildTimeoutMs while waiting for builder setup -> must reject with normal timeout Error (NOT AbortError)
+    const job2 = buildDockerImage({
+      contextDir: repoDir,
+      buildTimeoutMs: 60,
+      imageTag: 'reapd-pr-102:g1-abcdef0',
+      deploymentId: 'dep-102',
+      signal: new AbortController().signal,
+      runProcessImpl: fakeRunProcess,
+    });
+
+    // Job 3: healthy concurrent job waiting on the same builder setup -> must succeed once setup completes
+    const job3 = buildDockerImage({
+      contextDir: repoDir,
+      imageTag: 'reapd-pr-103:g1-abcdef0',
+      deploymentId: 'dep-103',
+      signal: new AbortController().signal,
+      runProcessImpl: fakeRunProcess,
+    });
+
+    ac1.abort();
+    await assert.rejects(
+      () => job1,
+      (err: unknown) => err instanceof AbortError,
+      'Cancelled caller must reject with AbortError',
+    );
+
+    await assert.rejects(
+      () => job2,
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.ok(!(err instanceof AbortError), 'Build timeout during setup must NOT be AbortError');
+        assert.match(err.message, /timed out while preparing isolated BuildKit builder/);
+        return true;
+      },
+    );
+
+    releaseCreate();
+    const res3 = await job3;
+    assert.equal(res3.imageTag, 'reapd-pr-103:g1-abcdef0');
+    assert.equal(createCalls, 1, 'Builder setup must run once across concurrent callers');
+    assert.equal(buildCalls, 1, 'Only the non-cancelled, non-timed-out job should invoke buildx build');
   } finally {
     if (prevBuildkitHost === undefined) delete process.env['REAPD_BUILDKIT_HOST'];
     else process.env['REAPD_BUILDKIT_HOST'] = prevBuildkitHost;

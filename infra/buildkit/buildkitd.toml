@@ -4,9 +4,11 @@
 # Security & resource notes:
 #   - `insecure-entitlements` stays empty: `network.host` and `security.insecure` are disabled,
 #     so hostile PR Dockerfiles using `RUN --network=host` or `RUN --security=insecure` fail closed.
-#   - `gckeepstorage` configures periodic cache garbage collection ONLY — it is NOT a hard disk
-#     quota. A single build step can still exceed `gckeepstorage` before GC runs; a hard disk cap
-#     requires a size-bounded filesystem or volume quota on `/home/user/.local/share/buildkit`.
+#   - `reservedSpace` is the minimum cache retained below which GC will not reclaim, and
+#     `maxUsedSpace` is the target ceiling above which GC reclaims cache during garbage collection.
+#     These control periodic GC ONLY — they are NOT a hard disk quota during an in-flight build
+#     step; a hard disk cap requires a size-bounded filesystem or volume quota on
+#     `/home/user/.local/share/buildkit`.
 
 debug = false
 insecure-entitlements = []
@@ -15,7 +17,8 @@ insecure-entitlements = []
   enabled = true
   max-parallelism = 2
   gc = true
-  gckeepstorage = 10000
+  reservedSpace = "2GB"
+  maxUsedSpace = "10GB"
   noProcessSandbox = false
 
 [worker.containerd]
