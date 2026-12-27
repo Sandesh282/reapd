@@ -148,7 +148,7 @@ export function normalizeDynamicSecrets(secrets?: Iterable<string>): string[] {
  *   - URL userinfo credentials across any scheme (`https://user:pass@host`, `redis://:pass@host`,
  *     `postgresql://user:pass@host`)
  */
-export function redactSecrets(input: string, extraSecrets?: readonly string[]): string {
+function redactDynamicSecrets(input: string, extraSecrets?: readonly string[]): string {
   let masked = input;
   if (extraSecrets && extraSecrets.length > 0) {
     for (const secret of extraSecrets) {
@@ -157,13 +157,21 @@ export function redactSecrets(input: string, extraSecrets?: readonly string[]): 
       }
     }
   }
-  return masked
+  return masked;
+}
+
+function redactPatternSecrets(input: string): string {
+  return input
     .replace(/(gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,})/g, '[REDACTED_GITHUB_TOKEN]')
     .replace(/(Authorization\s*:\s*)(?:Basic|Bearer|token)\s+[^\s"']+/gi, '$1[REDACTED]')
     .replace(/\b(Basic|Bearer)\s+[A-Za-z0-9+/=_.-]{16,}/g, '$1 [REDACTED]')
     // Scheme length is bounded ({0,31}) so a long dotted/dashed run (e.g. minified output) cannot
     // trigger quadratic rescans from every `\b` start position.
     .replace(/(\b[a-z][a-z0-9+.-]{0,31}:\/\/[^/\s:@]*:)[^@\s/]+(@)/gi, '$1[REDACTED]$2');
+}
+
+export function redactSecrets(input: string, extraSecrets?: readonly string[]): string {
+  return redactPatternSecrets(redactDynamicSecrets(input, extraSecrets));
 }
 
 /**
@@ -175,10 +183,15 @@ export function sanitizeAndTruncateLine(
   maxBytes: number = LOG_LINE_MAX_BYTES,
   extraSecrets?: readonly string[],
 ): string {
-  // Hard cap BEFORE regex redaction: bytes beyond this are discarded by truncation anyway, and
-  // bounding the input keeps worst-case regex cost predictable for pathological single-line output.
-  const bounded = rawText.length > MAX_REDACTION_INPUT_CHARS ? rawText.slice(0, MAX_REDACTION_INPUT_CHARS) : rawText;
-  const redacted = redactSecrets(bounded, extraSecrets).replace(/\r/g, '');
+  // Mask literal dynamic secrets BEFORE the 64 KiB cap so an oversized secret or one straddling
+  // 64 KiB cannot leak its prefix, then cap before the regex pass to keep worst-case regex cost
+  // bounded on pathological single-line output.
+  const dynamicallyRedacted = redactDynamicSecrets(rawText, extraSecrets);
+  const bounded =
+    dynamicallyRedacted.length > MAX_REDACTION_INPUT_CHARS
+      ? dynamicallyRedacted.slice(0, MAX_REDACTION_INPUT_CHARS)
+      : dynamicallyRedacted;
+  const redacted = redactPatternSecrets(bounded).replace(/\r/g, '');
   if (Buffer.byteLength(redacted, 'utf8') <= maxBytes) {
     return redacted;
   }

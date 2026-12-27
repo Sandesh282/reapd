@@ -439,3 +439,16 @@ void test('normalizeDynamicSecrets masks >=8-char multiline lines and checks raw
     'a=[REDACTED] b=[REDACTED] c=123456 d="[REDACTED]"',
   );
 });
+
+void test('sanitizeAndTruncateLine masks dynamic secrets before the 64 KiB regex input cap', () => {
+  // Case 1: oversized dynamic secret (> 64 KiB) at default 1024-byte output cap
+  const hugeSecret = `secret_${'S'.repeat(70_000)}`;
+  const maskedDefault = sanitizeAndTruncateLine(`token=${hugeSecret}`, undefined, [hugeSecret]);
+  assert.equal(maskedDefault, 'token=[REDACTED]');
+
+  // Case 2: normal secret straddling the 64 KiB cap boundary
+  const boundarySecret = 'boundary_secret_value_987654';
+  const straddlingLine = `${'a'.repeat(65_530)}${boundarySecret}`;
+  const maskedBoundary = sanitizeAndTruncateLine(straddlingLine, 70_000, [boundarySecret]);
+  assert.ok(!maskedBoundary.includes('bounda'), 'secret straddling 64 KiB cap must be masked before slicing');
+});

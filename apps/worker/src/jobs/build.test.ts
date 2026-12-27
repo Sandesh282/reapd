@@ -29,6 +29,5 @@ void test('createSanitizedBuildError strips raw message, original stack frames, 
   // Redacts BEFORE 512-char truncation so a secret at the boundary never leaks its prefix
   const boundaryErr = new Error(`${'a'.repeat(505)}${secret}`);
   const boundaryResult = createSanitizedBuildError(boundaryErr, [secret]);
-  assert.ok(boundaryResult.reason.length <= 512);
-  assert.ok(!boundaryResult.reason.includes('super_secret'));
+  assert.equal(boundaryResult.reason, `${'a'.repeat(505)}[REDACTED]`.slice(0, 512));
 });
