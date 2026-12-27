@@ -123,11 +123,16 @@ elif [[ "$SCHEMA_COUNT" != "8" ]]; then
   exit 1
 fi
 
+if [[ "$(docker exec reapd-postgres psql -U reapd -d reapd -tAqc "SELECT to_regclass('public.repository_env_vars');")" != "repository_env_vars" ]]; then
+  echo "🗄️  [prod-up] Applying PostgreSQL migration 0002_repository_env_vars.sql..."
+  docker exec -i reapd-postgres psql -v ON_ERROR_STOP=1 -U reapd -d reapd < "$ROOT/packages/db/src/migrations/0002_repository_env_vars.sql"
+fi
+
 echo "🔒 [prod-up] Applying and verifying host network isolation..."
 bash "$ROOT/infra/scripts/apply-network-isolation.sh" --apply
 bash "$ROOT/infra/scripts/apply-network-isolation.sh" --check
 
 echo "🚀 [prod-up] Starting control-plane and execution-plane services..."
-docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d "$@"
+docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d --build "$@"
 
 echo "✅ [prod-up] Production stack is up with verified host firewall isolation."

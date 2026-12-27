@@ -13,8 +13,10 @@ npm run certs:gen
 #    (`npm run env:init`, secrets are never printed).
 npm run infra:up
 
-# 3. Apply the database schema
-docker exec -i reapd-postgres psql -U reapd -d reapd < packages/db/src/migrations/0001_initial_schema.sql
+# 3. Apply the database schema migrations
+for f in packages/db/src/migrations/*.sql; do
+  docker exec -i reapd-postgres psql -v ON_ERROR_STOP=1 -U reapd -d reapd < "$f"
+done
 
 # 4. Run the Phase 1 smoke test — verifies end-to-end routing
 bash infra/scripts/cli-smoke.sh

@@ -19,6 +19,8 @@ API_LOG="$(mktemp /tmp/reapd-phase5-api-XXXXXX.log)"
 WORKER_LOG="$(mktemp /tmp/reapd-phase5-worker-XXXXXX.log)"
 API_PORT=3051
 TEST_SECRET="phase5-smoke-webhook-secret"
+TEST_ADMIN_TOKEN="phase5-admin-$(node -e 'console.log(crypto.randomUUID())')"
+TEST_ENC_KEY="$(openssl rand -hex 32)"
 TEST_QUEUE="build-phase5-$$"
 TEST_REPO_ID=999501
 PR_LIVE=501
@@ -28,6 +30,7 @@ RUN_TOKEN="$(node -e 'console.log(crypto.randomUUID())')"
 DELIVERY_INSTALL="$(node -e 'console.log(crypto.randomUUID())')"
 DELIVERY_LIVE="$(node -e 'console.log(crypto.randomUUID())')"
 DELIVERY_FAIL="$(node -e 'console.log(crypto.randomUUID())')"
+DELIVERY_ENV="$(node -e 'console.log(crypto.randomUUID())')"
 DELIVERY_CRASH="$(node -e 'console.log(crypto.randomUUID())')"
 API_PID=""
 WORKER_PID=""
@@ -53,7 +56,7 @@ cleanup() {
   docker exec -i reapd-redis sh -c "redis-cli --scan --pattern 'bull:$TEST_QUEUE*' | xargs -r redis-cli del" >/dev/null 2>&1 || true
   docker exec -i reapd-postgres psql -U reapd -d reapd -q <<SQL >/dev/null 2>&1 || true
 DELETE FROM webhook_deliveries WHERE delivery_id IN (
-  '$DELIVERY_INSTALL', '$DELIVERY_LIVE', '$DELIVERY_FAIL', '$DELIVERY_CRASH'
+  '$DELIVERY_INSTALL', '$DELIVERY_LIVE', '$DELIVERY_FAIL', '$DELIVERY_ENV', '$DELIVERY_CRASH'
 );
 DELETE FROM repositories WHERE github_repo_id = $TEST_REPO_ID;
 SQL
@@ -108,13 +111,55 @@ git -C "$TMP_REPO" add Dockerfile
 git -C "$TMP_REPO" commit -q -m "commit slow crash build"
 SHA_CRASH="$(git -C "$TMP_REPO" rev-parse HEAD)"
 
+cat > "$TMP_REPO/server.js" <<'EOF'
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const http = require('node:http');
+const port = Number(process.env.PORT || 3000);
+const expectedBuildHash = crypto.createHash('sha256').update('ba_phase5_secret_value_123456').digest('hex');
+const actualBuildHash = fs.existsSync('./build_secret.sha256')
+  ? fs.readFileSync('./build_secret.sha256', 'utf8').trim()
+  : '';
+
+http.createServer((req, res) => {
+  if (req.url === '/health') { res.writeHead(200); return res.end('ok'); }
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(JSON.stringify({
+    hasRuntimeSecret: process.env.RUNTIME_SECRET === 'rt_phase5_secret_value_987654',
+    buildHashMatches: actualBuildHash === expectedBuildHash,
+    reapdPreview: process.env.REAPD_PREVIEW,
+    reapdPrNumber: process.env.REAPD_PR_NUMBER,
+  }));
+}).listen(port, '0.0.0.0');
+EOF
+
+cat > "$TMP_REPO/Dockerfile" <<'EOF'
+FROM node:22-alpine
+WORKDIR /app
+ARG BUILD_SECRET
+RUN echo "phase5-build-secret-check:${BUILD_SECRET}" \
+  && node -e "const c=require('node:crypto'),fs=require('node:fs');fs.writeFileSync('build_secret.sha256',c.createHash('sha256').update(process.env.BUILD_SECRET||'').digest('hex'));"
+COPY server.js ./
+USER node
+EXPOSE 3000
+CMD ["node", "server.js"]
+EOF
+git -C "$TMP_REPO" add Dockerfile server.js
+git -C "$TMP_REPO" commit -q -m "commit encrypted env + build arg fixture"
+SHA_ENV="$(git -C "$TMP_REPO" rev-parse HEAD)"
+
 cd "$ROOT"
 MKCERT_CAROOT="$(mkcert -CAROOT)"
 export NODE_EXTRA_CA_CERTS="$MKCERT_CAROOT/rootCA.pem"
 
+# Ensure 0002 migration is present on pre-existing local dev volumes
+docker exec -i reapd-postgres psql -v ON_ERROR_STOP=1 -U reapd -d reapd \
+  < "$ROOT/packages/db/src/migrations/0002_repository_env_vars.sql" >/dev/null
+
 # ── 2. Start API server and BullMQ worker ────────────────────────────────────
 echo "🚀 Starting API server on :$API_PORT..."
 PORT="$API_PORT" GITHUB_WEBHOOK_SECRET="$TEST_SECRET" REAPD_BUILD_QUEUE="$TEST_QUEUE" \
+  REAPD_ADMIN_TOKEN="$TEST_ADMIN_TOKEN" REAPD_ENV_ENCRYPTION_KEY="$TEST_ENC_KEY" \
   node --import tsx "$ROOT/apps/api/src/index.ts" >"$API_LOG" 2>&1 &
 API_PID=$!
 
@@ -133,6 +178,7 @@ fi
 
 echo "👷 Starting BullMQ worker..."
 REAPD_REPO_URL_OVERRIDE="$TMP_REPO" REAPD_BUILD_QUEUE="$TEST_QUEUE" \
+  REAPD_ENV_ENCRYPTION_KEY="$TEST_ENC_KEY" \
   node --import tsx "$ROOT/apps/worker/src/index.ts" >"$WORKER_LOG" 2>&1 &
 WORKER_PID=$!
 sleep 1
@@ -146,10 +192,11 @@ send_pr_webhook() {
   local delivery_id="$1"
   local pr_num="$2"
   local sha="$3"
+  local action="${4:-opened}"
   local payload
   payload="$(cat <<JSON
 {
-  "action": "opened",
+  "action": "$action",
   "number": $pr_num,
   "pull_request": {
     "number": $pr_num,
@@ -361,6 +408,128 @@ if [[ "$FAIL_LAST" != *"end:FAILED"* ]] || [[ "$FAIL_TTL" -le 21600 ]]; then
   exit 1
 fi
 echo "📡 Verified failed build stream $FAIL_KEY ends with 'end:FAILED' (ttl=${FAIL_TTL}s)"
+
+# ── 4b. Verify encrypted repository env vars, BuildKit build args, and SSE log redaction (#32)
+echo "🔐 Verifying PUT/GET/DELETE /api/repositories/:id/env, AES-256-GCM at-rest storage, and build log redaction..."
+REPO_UUID="$(docker exec -i reapd-postgres psql -U reapd -d reapd -tAq -c \
+  "SELECT id FROM repositories WHERE github_repo_id = $TEST_REPO_ID LIMIT 1;")"
+
+node - "http://127.0.0.1:$API_PORT" "$REPO_UUID" "$TEST_ADMIN_TOKEN" <<'NODE_EOF'
+const assert = require('node:assert/strict');
+const [apiBase, repoId, token] = process.argv.slice(2);
+
+(async () => {
+  // Unauthenticated request -> 401
+  const unauth = await fetch(`${apiBase}/api/repositories/${repoId}/env`);
+  assert.equal(unauth.status, 401);
+
+  // Reserved key -> 400
+  const badKey = await fetch(`${apiBase}/api/repositories/${repoId}/env`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+    body: JSON.stringify({ key: 'LD_PRELOAD', value: '/tmp/evil.so' }),
+  });
+  assert.equal(badKey.status, 400);
+
+  // Configure runtime secret + build-arg secret
+  const putRes = await fetch(`${apiBase}/api/repositories/${repoId}/env`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      variables: [
+        { key: 'RUNTIME_SECRET', value: 'rt_phase5_secret_value_987654', isBuildArg: false },
+        { key: 'BUILD_SECRET', value: 'ba_phase5_secret_value_123456', isBuildArg: true },
+      ],
+    }),
+  });
+  assert.equal(putRes.status, 200);
+  const putText = await putRes.text();
+  assert.ok(!putText.includes('rt_phase5_secret_value_987654'));
+  assert.ok(!putText.includes('ba_phase5_secret_value_123456'));
+
+  const getRes = await fetch(`${apiBase}/api/repositories/${repoId}/env`, {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(getRes.status, 200);
+  const getJson = await getRes.json();
+  assert.deepEqual(
+    getJson.variables.map((v) => ({ key: v.key, isBuildArg: v.isBuildArg })),
+    [
+      { key: 'BUILD_SECRET', isBuildArg: true },
+      { key: 'RUNTIME_SECRET', isBuildArg: false },
+    ],
+  );
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+NODE_EOF
+
+RAW_CIPHER_HEX="$(docker exec -i reapd-postgres psql -U reapd -d reapd -tAq -c \
+  "SELECT string_agg(encode(encrypted_value, 'hex'), ':') FROM repository_env_vars WHERE repo_id = '$REPO_UUID';")"
+if node -e "const hex = process.argv[1]; const txt = Buffer.from(hex.replace(/:/g, ''), 'hex').toString('utf8'); process.exit(txt.includes('phase5_secret_value') ? 0 : 1);" "$RAW_CIPHER_HEX"; then
+  echo "❌ FAIL: repository_env_vars stored plaintext secret bytes in PostgreSQL"
+  exit 1
+fi
+
+send_pr_webhook "$DELIVERY_ENV" "$PR_LIVE" "$SHA_ENV" "synchronize"
+
+ENV_GEN2_STATUS=""
+for _ in {1..120}; do
+  ENV_GEN2_STATUS="$(docker exec -i reapd-postgres psql -U reapd -d reapd -tAq -c \
+    "SELECT status FROM deployments WHERE subdomain = 'pr-$PR_LIVE' AND generation = 2 LIMIT 1;")"
+  if [[ "$ENV_GEN2_STATUS" == "LIVE" || "$ENV_GEN2_STATUS" == "FAILED" || "$ENV_GEN2_STATUS" == "SUPERSEDED" ]]; then
+    break
+  fi
+  sleep 1
+done
+
+if [[ "$ENV_GEN2_STATUS" != "LIVE" ]]; then
+  echo "❌ FAIL: expected PR #$PR_LIVE Generation 2 (encrypted env) to reach LIVE, got '$ENV_GEN2_STATUS'"
+  cat "$WORKER_LOG"
+  exit 1
+fi
+
+DEPLOY_ENV_ID="$(docker exec -i reapd-postgres psql -U reapd -d reapd -tAq -c \
+  "SELECT id FROM deployments WHERE subdomain = 'pr-$PR_LIVE' AND generation = 2 LIMIT 1;")"
+PREVIEW_ENV_BODY="$(curl -fsSL "https://pr-$PR_LIVE.preview.localhost/")"
+
+node - "http://127.0.0.1:$API_PORT" "$REPO_UUID" "$TEST_ADMIN_TOKEN" "$DEPLOY_ENV_ID" "$PREVIEW_ENV_BODY" <<'NODE_EOF'
+const assert = require('node:assert/strict');
+const [apiBase, repoId, token, deployId, previewBody] = process.argv.slice(2);
+
+(async () => {
+  const previewJson = JSON.parse(previewBody);
+  assert.deepEqual(previewJson, {
+    hasRuntimeSecret: true,
+    buildHashMatches: true,
+    reapdPreview: 'true',
+    reapdPrNumber: '501',
+  });
+
+  const logsRes = await fetch(`${apiBase}/api/deployments/${deployId}/logs`);
+  assert.equal(logsRes.status, 200);
+  const logsText = await logsRes.text();
+  assert.match(logsText, /phase5-build-secret-check:\[REDACTED\]/);
+  assert.ok(!logsText.includes('ba_phase5_secret_value_123456'), 'Build secret leaked into SSE logs');
+  assert.ok(!logsText.includes('rt_phase5_secret_value_987654'), 'Runtime secret leaked into SSE logs');
+
+  const delRes = await fetch(`${apiBase}/api/repositories/${repoId}/env/BUILD_SECRET`, {
+    method: 'DELETE',
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(delRes.status, 200);
+
+  const afterDel = await (await fetch(`${apiBase}/api/repositories/${repoId}/env`, {
+    headers: { authorization: `Bearer ${token}` },
+  })).json();
+  assert.deepEqual(afterDel.variables.map((v) => v.key), ['RUNTIME_SECRET']);
+  console.log(`✅ Encrypted repo env vars, BuildKit build args, runtime metadata, and SSE log redaction verified`);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+NODE_EOF
 
 # ── 5. Trigger PR #503, SIGKILL worker mid-build, and verify DB fallback ─────
 echo "💀 Triggering PR #$PR_CRASH, waiting for BUILDING, then SIGKILLing worker to test dead-worker SSE fallback..."

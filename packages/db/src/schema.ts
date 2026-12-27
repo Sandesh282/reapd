@@ -1,10 +1,11 @@
 // packages/db/src/schema.ts
-// Drizzle ORM schema — TypeScript mirror of 0001_initial_schema.sql.
-// Keep these two files in sync whenever you add columns or tables.
+// Drizzle ORM schema — TypeScript mirror of packages/db/src/migrations/*.sql.
+// Keep these files in sync whenever you add columns or tables.
 
 import {
   pgTable,
   pgEnum,
+  customType,
   uuid,
   bigint,
   varchar,
@@ -17,6 +18,12 @@ import {
   index,
   unique,
 } from 'drizzle-orm/pg-core';
+
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({
+  dataType() {
+    return 'bytea';
+  },
+});
 
 // ── Enum types ────────────────────────────────────────────────────────────────
 
@@ -140,4 +147,25 @@ export const webhookDeliveries = pgTable('webhook_deliveries', {
   eventType:  varchar('event_type', { length: 64 }).notNull(),
   receivedAt: timestamp('received_at', { withTimezone: true }).notNull().defaultNow(),
 });
+
+// ── repository_env_vars ───────────────────────────────────────────────────────
+
+export const repositoryEnvVars = pgTable(
+  'repository_env_vars',
+  {
+    id:             uuid('id').primaryKey().defaultRandom(),
+    repoId:         uuid('repo_id').notNull().references(() => repositories.id, { onDelete: 'cascade' }),
+    key:            varchar('key', { length: 128 }).notNull(),
+    encryptedValue: bytea('encrypted_value').notNull(),
+    iv:             bytea('iv').notNull(),
+    authTag:        bytea('auth_tag').notNull(),
+    isBuildArg:     boolean('is_build_arg').notNull().default(false),
+    createdAt:      timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt:      timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    unique('uq_repo_env_vars_repo_key').on(table.repoId, table.key),
+    index('idx_repo_env_vars_repo').on(table.repoId),
+  ]
+);
 

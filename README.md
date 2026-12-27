@@ -253,6 +253,8 @@ Key variables:
 | `REAPD_MAX_PIDS` | Host ceiling for `reapd.json` `resources.pids` (default `512`) |
 | `REAPD_MAX_BUILD_TIMEOUT_SEC` | Host ceiling for `reapd.json` `buildTimeoutSec` (default `900`, must fit inside reconciler stuck window) |
 | `REAPD_MAX_HEALTH_TIMEOUT_SEC` | Host ceiling for `reapd.json` `healthTimeoutSec` (default `120`, must fit inside reconciler stuck window) |
+| `REAPD_ENV_ENCRYPTION_KEY` | 32-byte AES-256-GCM key (64 hex chars) for encrypting per-repo env vars (`npm run env:init`) |
+| `REAPD_ADMIN_TOKEN` | Bearer token gating `PUT/GET/DELETE /api/repositories/:id/env` (`npm run env:init`) |
 
 ### Per-Repository Manifest (`reapd.json`)
 
@@ -278,6 +280,16 @@ Target repositories can optionally commit a `reapd.json` at the repository root 
 ```
 
 `context` and an explicit `dockerfile` resolve relative to the **repository root** (matching `docker build --file docker/Dockerfile.web services/web`). When `dockerfile` is omitted, reapd uses `<context>/Dockerfile`. Other defaults are context `.`, port `3000`, `GET /health` (`30s`), `300s` build timeout, `512 MB` RAM (zero swap), `0.5 vCPU`, `100` PIDs, and smoke path `/`.
+
+### Per-Repository Environment Variables & Security Caveats
+
+Operators can store per-repository preview environment variables encrypted at rest (AES-256-GCM via `REAPD_ENV_ENCRYPTION_KEY`) through `PUT /api/repositories/:id/env` (gated by `REAPD_ADMIN_TOKEN`). Keep these security properties in mind:
+
+- **Short values (`< 8` characters) are not masked:** All repository env vars share one table without a separate secret-vs-plain flag (so plain config like `PORT=8080` or `DEBUG=1` is accepted). Values shorter than 8 characters are intentionally not masked in build/runtime logs; use ≥8-character secrets and avoid printing short sensitive values.
+- **Build args can appear in `docker history`:** Variables with `isBuildArg: true` are passed via `--build-arg <KEY>` (never `=VALUE` on argv) so they stay out of host `ps` listings, but Docker/BuildKit image history and layers can still retain build-arg values. Reserve `isBuildArg: true` for non-secret build configuration (such as `NEXT_PUBLIC_*`), not runtime secrets.
+- **Log masking is best-effort:** Redaction scrubs exact values and multiline lines (≥8 chars) before truncation, but encoded, hashed, or transformed output (for example base64, hex, URL-encoded, or split character-by-character) bypasses literal substring masking.
+- **All same-repo PRs receive the repository's secrets:** Fork PRs are rejected at the webhook boundary, but every collaborator who can open a PR from a branch on the same repository gets the repository's configured env vars during preview builds and runtime.
+- **Reserved prefixes:** Keys starting with `REAPD_`, `BUILDKIT_`, `BUILDX_`, or `DOCKER_` (as well as runtime/linker keys like `PATH`, `LD_PRELOAD`, `NODE_OPTIONS`) are rejected.
 
 ### 3. Start the infrastructure
 

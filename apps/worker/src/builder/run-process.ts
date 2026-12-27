@@ -17,6 +17,7 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { AbortError } from '@reapd/docker-client';
+import { redactSecrets } from '../logs/log-sink.js';
 
 export type LogHandler = (stream: 'stdout' | 'stderr', line: string) => void;
 
@@ -39,6 +40,12 @@ export interface RunProcessOptions {
    * when the caller's own `onLog` is optional.
    */
   onLog: LogHandler | undefined;
+  /**
+   * Optional per-line redactor applied to stderr lines BEFORE appending to the 2 KB error tail.
+   * Defaults to built-in `redactSecrets` so tokens spanning the 2048-char boundary are masked
+   * before slicing.
+   */
+  redactLine?: (line: string) => string;
 }
 
 /**
@@ -71,9 +78,10 @@ export function runProcess(opts: RunProcessOptions): Promise<void> {
     };
     rl.stdout.on('line', (line) => opts.onLog?.('stdout', line));
 
+    const redactLine = opts.redactLine ?? ((line: string) => redactSecrets(line));
     let stderrTail = '';
     rl.stderr.on('line', (line) => {
-      stderrTail = (stderrTail + line + '\n').slice(-2048);
+      stderrTail = (stderrTail + redactLine(line) + '\n').slice(-2048);
       opts.onLog?.('stderr', line);
     });
 

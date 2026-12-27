@@ -16,6 +16,7 @@ import {
   createLogSink,
   type LogRedisClient,
   type LogRedisPipeline,
+  normalizeDynamicSecrets,
   type PipelineExecResult,
   redactSecrets,
   sanitizeAndTruncateLine,
@@ -366,4 +367,88 @@ test('createLogSink handles Redis ready timeout gracefully, includes lastRedisEr
     warnings[1] ?? '',
     /Failed to write end marker \(FAILED\).*remains unavailable.*lastError=NOAUTH.*\(\+1 earlier warning\(s\) suppressed\)/,
   );
+});
+
+void test('normalizeDynamicSecrets and createLogSink.addSecrets scrub custom repo secrets (including regex metachars and boundary splits) before truncation', async () => {
+  const shortIgnored = 'short77';
+  const prefixSecret = 'my_api_secret_12345';
+  const longerSecret = 'my_api_secret_12345_extended';
+  const regexMetaSecret = 'sk$live[prod]*(a+b)?\\token99';
+
+  const normalized = normalizeDynamicSecrets([
+    shortIgnored,
+    prefixSecret,
+    longerSecret,
+    `  ${regexMetaSecret}  `,
+  ]);
+  // Sorted longest-first; short (<8 chars) excluded
+  assert.ok(!normalized.includes(shortIgnored));
+  assert.ok(normalized.indexOf(longerSecret) < normalized.indexOf(prefixSecret));
+
+  // Superset secret is masked cleanly without leaving `_extended` trailing
+  assert.equal(
+    redactSecrets(`key1=${longerSecret} key2=${regexMetaSecret}`, normalized),
+    'key1=[REDACTED] key2=[REDACTED]',
+  );
+
+  // Secret sitting across the 1024-byte truncation boundary is redacted BEFORE slicing
+  const pad = 'a'.repeat(1015);
+  const truncated = sanitizeAndTruncateLine(`${pad}${longerSecret}`, 1024, normalized);
+  assert.ok(!truncated.includes('my_api_secret'));
+
+  const fake = createFakeRedis();
+  const sink = createLogSink({ deploymentId: 'dep-dyn-secrets', redis: fake.client });
+  sink.addSecrets([longerSecret, regexMetaSecret]);
+  sink.write('build', 'stdout', `Echoing ${longerSecret} and ${regexMetaSecret}`);
+  await sink.end('LIVE');
+
+  assert.equal(fake.xadds[0]?.text, 'Echoing [REDACTED] and [REDACTED]');
+});
+
+void test('normalizeDynamicSecrets masks >=8-char multiline lines and checks raw vs trimmed length separately', () => {
+  const multiline = [
+    '-----BEGIN PRIVATE KEY-----',
+    'line8chr',
+    'line11chars',
+    'short7c',
+    '  pad8ch  ',
+    '-----END PRIVATE KEY-----',
+  ].join('\n');
+
+  const normalized = normalizeDynamicSecrets([
+    multiline,
+    '  123456', // raw length 8, trimmed length 6 -> raw included, trimmed excluded
+    '        ', // all whitespace -> excluded
+  ]);
+
+  // 8-char and 11-char lines in multiline secrets must be masked
+  assert.ok(normalized.includes('line8chr'), '8-char multiline line must be masked');
+  assert.ok(normalized.includes('line11chars'), '11-char multiline line must be masked');
+  assert.ok(!normalized.includes('short7c'), '7-char multiline line must remain unmasked');
+  assert.ok(!normalized.includes('-----BEGIN PRIVATE KEY-----'), 'PEM headers must be skipped');
+
+  // Raw vs trimmed checked separately: raw "  123456" (len 8) is masked, trimmed "123456" (len 6) is NOT
+  assert.ok(normalized.includes('  123456'), '8-char raw value with non-whitespace must be masked');
+  assert.ok(!normalized.includes('123456'), '6-char trimmed value must NOT be masked');
+  assert.ok(normalized.includes('  pad8ch  '), '10-char raw multiline line must be masked');
+  assert.ok(!normalized.includes('pad8ch'), '6-char trimmed multiline line must NOT be masked');
+  assert.ok(!normalized.includes('        '), 'All-whitespace string must NEVER be masked');
+
+  assert.equal(
+    redactSecrets('a=line8chr b=line11chars c=123456 d="  123456"', normalized),
+    'a=[REDACTED] b=[REDACTED] c=123456 d="[REDACTED]"',
+  );
+});
+
+void test('sanitizeAndTruncateLine masks dynamic secrets before the 64 KiB regex input cap', () => {
+  // Case 1: oversized dynamic secret (> 64 KiB) at default 1024-byte output cap
+  const hugeSecret = `secret_${'S'.repeat(70_000)}`;
+  const maskedDefault = sanitizeAndTruncateLine(`token=${hugeSecret}`, undefined, [hugeSecret]);
+  assert.equal(maskedDefault, 'token=[REDACTED]');
+
+  // Case 2: normal secret straddling the 64 KiB cap boundary
+  const boundarySecret = 'boundary_secret_value_987654';
+  const straddlingLine = `${'a'.repeat(65_530)}${boundarySecret}`;
+  const maskedBoundary = sanitizeAndTruncateLine(straddlingLine, 70_000, [boundarySecret]);
+  assert.ok(!maskedBoundary.includes('bounda'), 'secret straddling 64 KiB cap must be masked before slicing');
 });

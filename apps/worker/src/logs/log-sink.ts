@@ -74,11 +74,15 @@ export interface CreateLogSinkOptions {
   safetyTtlSeconds?: number;
   finalTtlSeconds?: number;
   readyTimeoutMs?: number;
+  /** Optional custom secret values (e.g. decrypted repository env vars) scrubbed before truncation */
+  extraSecrets?: Iterable<string>;
 }
 
 export interface LogSink {
   /** Enqueues a log line and triggers an asynchronous background flush. Never throws. */
   write: (source: LogSource, stream: LogStream, text: string, ts?: number) => void;
+  /** Registers additional secret values to scrub from all subsequent log writes. */
+  addSecrets: (secrets: Iterable<string>) => void;
   /** Waits for all currently queued lines to be flushed to Redis. Never throws. */
   flush: () => Promise<void>;
   /**
@@ -96,9 +100,47 @@ const MAX_CONSECUTIVE_BATCH_FAILURES = 2;
 const WARN_RATE_LIMIT_MS = 5000;
 const MAX_REDACTION_INPUT_CHARS = 64 * 1024;
 const TRUNCATED_SUFFIX = ' ... [truncated]';
+export const MIN_DYNAMIC_SECRET_LENGTH = 8;
+
+/**
+ * Deduplicates, extracts multiline PEM/config lines (>= `MIN_DYNAMIC_SECRET_LENGTH`), checks
+ * raw and trimmed lengths separately against `MIN_DYNAMIC_SECRET_LENGTH` (8 chars, skipping
+ * all-whitespace strings), and sorts descending by length so longer supersets are masked before
+ * shorter prefixes via literal `replaceAll` (zero RegExp metacharacter risk).
+ *
+ * Note: Repository env vars are not distinguished as secret vs plain config, so values shorter
+ * than 8 characters are intentionally not masked to avoid corrupting normal build logs.
+ */
+export function normalizeDynamicSecrets(secrets?: Iterable<string>): string[] {
+  if (!secrets) return [];
+  const candidates = new Set<string>();
+  const addCandidate = (value: string): void => {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) return;
+    if (value.length >= MIN_DYNAMIC_SECRET_LENGTH) {
+      candidates.add(value);
+    }
+    if (trimmed.length >= MIN_DYNAMIC_SECRET_LENGTH) {
+      candidates.add(trimmed);
+    }
+  };
+  for (const raw of secrets) {
+    if (typeof raw !== 'string') continue;
+    addCandidate(raw);
+    if (raw.includes('\n') || raw.includes('\r')) {
+      for (const line of raw.split(/\r?\n/)) {
+        const cleanLine = line.trim();
+        if (cleanLine.length === 0 || cleanLine.startsWith('-----')) continue;
+        addCandidate(line);
+      }
+    }
+  }
+  return Array.from(candidates).sort((a, b) => b.length - a.length);
+}
 
 /**
  * Redacts credentials and tokens from raw log text BEFORE length truncation:
+ *   - Custom dynamic secret values (`extraSecrets`, length >= 8, literal `replaceAll`)
  *   - GitHub tokens (`ghs_...`, `ghp_...`, `gho_...`, `ghu_...`, `ghr_...`, `github_pat_...`)
  *   - `Authorization: <scheme> <token>` headers (including `GIT_CONFIG_VALUE_*` extraheaders)
  *   - `Basic <base64>` and `Bearer <token>` credentials (16+ token chars, case-sensitive scheme so
@@ -106,7 +148,19 @@ const TRUNCATED_SUFFIX = ' ... [truncated]';
  *   - URL userinfo credentials across any scheme (`https://user:pass@host`, `redis://:pass@host`,
  *     `postgresql://user:pass@host`)
  */
-export function redactSecrets(input: string): string {
+function redactDynamicSecrets(input: string, extraSecrets?: readonly string[]): string {
+  let masked = input;
+  if (extraSecrets && extraSecrets.length > 0) {
+    for (const secret of extraSecrets) {
+      if (secret.length >= MIN_DYNAMIC_SECRET_LENGTH && masked.includes(secret)) {
+        masked = masked.replaceAll(secret, '[REDACTED]');
+      }
+    }
+  }
+  return masked;
+}
+
+function redactPatternSecrets(input: string): string {
   return input
     .replace(/(gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,})/g, '[REDACTED_GITHUB_TOKEN]')
     .replace(/(Authorization\s*:\s*)(?:Basic|Bearer|token)\s+[^\s"']+/gi, '$1[REDACTED]')
@@ -116,6 +170,10 @@ export function redactSecrets(input: string): string {
     .replace(/(\b[a-z][a-z0-9+.-]{0,31}:\/\/[^/\s:@]*:)[^@\s/]+(@)/gi, '$1[REDACTED]$2');
 }
 
+export function redactSecrets(input: string, extraSecrets?: readonly string[]): string {
+  return redactPatternSecrets(redactDynamicSecrets(input, extraSecrets));
+}
+
 /**
  * Redacts secrets first, strips lone `\r` characters so terminal lines stay clean,
  * and caps the UTF-8 byte length to `maxBytes` (default 1024 bytes).
@@ -123,11 +181,17 @@ export function redactSecrets(input: string): string {
 export function sanitizeAndTruncateLine(
   rawText: string,
   maxBytes: number = LOG_LINE_MAX_BYTES,
+  extraSecrets?: readonly string[],
 ): string {
-  // Hard cap BEFORE regex redaction: bytes beyond this are discarded by truncation anyway, and
-  // bounding the input keeps worst-case regex cost predictable for pathological single-line output.
-  const bounded = rawText.length > MAX_REDACTION_INPUT_CHARS ? rawText.slice(0, MAX_REDACTION_INPUT_CHARS) : rawText;
-  const redacted = redactSecrets(bounded).replace(/\r/g, '');
+  // Mask literal dynamic secrets BEFORE the 64 KiB cap so an oversized secret or one straddling
+  // 64 KiB cannot leak its prefix, then cap before the regex pass to keep worst-case regex cost
+  // bounded on pathological single-line output.
+  const dynamicallyRedacted = redactDynamicSecrets(rawText, extraSecrets);
+  const bounded =
+    dynamicallyRedacted.length > MAX_REDACTION_INPUT_CHARS
+      ? dynamicallyRedacted.slice(0, MAX_REDACTION_INPUT_CHARS)
+      : dynamicallyRedacted;
+  const redacted = redactPatternSecrets(bounded).replace(/\r/g, '');
   if (Buffer.byteLength(redacted, 'utf8') <= maxBytes) {
     return redacted;
   }
@@ -216,6 +280,7 @@ export function createLogSink(opts: CreateLogSinkOptions): LogSink {
       );
       return {
         write: () => {},
+        addSecrets: () => {},
         flush: async () => {},
         end: async () => {},
       };
@@ -235,10 +300,17 @@ export function createLogSink(opts: CreateLogSinkOptions): LogSink {
       );
       return {
         write: () => {},
+        addSecrets: () => {},
         flush: async () => {},
         end: async () => {},
       };
     }
+  }
+
+  let dynamicSecrets = normalizeDynamicSecrets(opts.extraSecrets);
+
+  function addSecrets(secrets: Iterable<string>): void {
+    dynamicSecrets = normalizeDynamicSecrets([...dynamicSecrets, ...secrets]);
   }
 
   // Capture the most recent connection/auth error (redacted) on both owned and injected clients so
@@ -396,7 +468,7 @@ export function createLogSink(opts: CreateLogSinkOptions): LogSink {
   ): void {
     if (sealed) return;
 
-    const text = sanitizeAndTruncateLine(rawText, maxLineBytes);
+    const text = sanitizeAndTruncateLine(rawText, maxLineBytes, dynamicSecrets);
     if (text.length === 0) return;
 
     if (queue.length >= maxQueueSize) {
@@ -470,5 +542,5 @@ export function createLogSink(opts: CreateLogSinkOptions): LogSink {
     }
   }
 
-  return { write, flush, end };
+  return { write, addSecrets, flush, end };
 }

@@ -56,6 +56,8 @@ export interface RunSmokeCheckOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
   settleWaitMs?: number;
+  /** Optional custom secret values (e.g. repository env vars) scrubbed from page/console errors */
+  extraSecrets?: readonly string[];
   onLog?: (stream: 'stdout' | 'stderr', line: string) => void;
   /** Optional override for unit tests; defaults to real Playwright headless Chromium. */
   probePage?: (opts: {
@@ -63,6 +65,7 @@ export interface RunSmokeCheckOptions {
     signal: AbortSignal;
     timeoutMs: number;
     settleWaitMs: number;
+    extraSecrets?: readonly string[];
     onLog?: (stream: 'stdout' | 'stderr', line: string) => void;
   }) => Promise<SmokeCheckProbeResult>;
 }
@@ -90,8 +93,12 @@ const SYSTEM_CHROMIUM_CANDIDATES = [
 ];
 
 /** Redacts secrets BEFORE truncating a single error string to `maxChars`. */
-export function sanitizeSmokeErrorText(raw: string, maxChars: number = PER_ERROR_MAX_CHARS): string {
-  const redacted = redactSecrets(raw).replace(/\s+/g, ' ').trim();
+export function sanitizeSmokeErrorText(
+  raw: string,
+  maxChars: number = PER_ERROR_MAX_CHARS,
+  extraSecrets?: readonly string[],
+): string {
+  const redacted = redactSecrets(raw, extraSecrets).replace(/\s+/g, ' ').trim();
   if (redacted.length <= maxChars) return redacted;
   return `${redacted.slice(0, maxChars)}...`;
 }
@@ -270,6 +277,7 @@ export async function probeWithPlaywrightChromium(opts: {
   signal: AbortSignal;
   timeoutMs: number;
   settleWaitMs: number;
+  extraSecrets?: readonly string[];
   onLog?: (stream: 'stdout' | 'stderr', line: string) => void;
 }): Promise<SmokeCheckProbeResult> {
   if (opts.signal.aborted) {
@@ -300,7 +308,9 @@ export async function probeWithPlaywrightChromium(opts: {
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    throw new SmokeUnavailableError(`Failed to launch Chromium: ${sanitizeSmokeErrorText(msg)}`);
+    throw new SmokeUnavailableError(
+      `Failed to launch Chromium: ${sanitizeSmokeErrorText(msg, PER_ERROR_MAX_CHARS, opts.extraSecrets)}`,
+    );
   }
 
   const onAbort = (): void => {
@@ -357,12 +367,14 @@ export async function probeWithPlaywrightChromium(opts: {
         if (text.includes('ERR_BLOCKED_BY_CLIENT')) {
           return;
         }
-        consoleErrors.push(sanitizeSmokeErrorText(text));
+        consoleErrors.push(sanitizeSmokeErrorText(text, PER_ERROR_MAX_CHARS, opts.extraSecrets));
       }
     });
 
     page.on('pageerror', (err) => {
-      pageErrors.push(sanitizeSmokeErrorText(err.message || String(err)));
+      pageErrors.push(
+        sanitizeSmokeErrorText(err.message || String(err), PER_ERROR_MAX_CHARS, opts.extraSecrets),
+      );
     });
 
     const response = await page.goto(opts.previewUrl, {
@@ -429,7 +441,10 @@ export async function probeWithPlaywrightChromium(opts: {
  *
  * All error messages are redacted BEFORE per-item and total truncation.
  */
-export function evaluateSmokeProbe(probe: SmokeCheckProbeResult): {
+export function evaluateSmokeProbe(
+  probe: SmokeCheckProbeResult,
+  extraSecrets?: readonly string[],
+): {
   passed: boolean;
   consoleErrorCount: number;
   failureMessage: string | null;
@@ -446,10 +461,10 @@ export function evaluateSmokeProbe(probe: SmokeCheckProbeResult): {
     reasons.push('Empty rendered root DOM (document.body had no visible text or media)');
   }
   for (const err of probe.pageErrors) {
-    reasons.push(`Uncaught pageerror: ${sanitizeSmokeErrorText(err)}`);
+    reasons.push(`Uncaught pageerror: ${sanitizeSmokeErrorText(err, PER_ERROR_MAX_CHARS, extraSecrets)}`);
   }
   for (const err of probe.consoleErrors) {
-    reasons.push(`console.error: ${sanitizeSmokeErrorText(err)}`);
+    reasons.push(`console.error: ${sanitizeSmokeErrorText(err, PER_ERROR_MAX_CHARS, extraSecrets)}`);
   }
 
   if (reasons.length === 0) {
@@ -501,6 +516,7 @@ export async function runPlaywrightSmokeCheck(
       signal: combinedSignal,
       timeoutMs,
       settleWaitMs,
+      ...(opts.extraSecrets ? { extraSecrets: opts.extraSecrets } : {}),
       ...(opts.onLog ? { onLog: opts.onLog } : {}),
     });
 
@@ -509,7 +525,7 @@ export async function runPlaywrightSmokeCheck(
     }
 
     const durationMs = Math.max(1, Date.now() - startMs);
-    const evaluated = evaluateSmokeProbe(probe);
+    const evaluated = evaluateSmokeProbe(probe, opts.extraSecrets);
 
     if (evaluated.passed) {
       opts.onLog?.(
@@ -543,7 +559,7 @@ export async function runPlaywrightSmokeCheck(
     const durationMs = Math.max(1, Date.now() - startMs);
 
     if (err instanceof SmokeUnavailableError) {
-      const skipMsg = sanitizeSmokeErrorText(err.message, FAILURE_MESSAGE_MAX_CHARS);
+      const skipMsg = sanitizeSmokeErrorText(err.message, FAILURE_MESSAGE_MAX_CHARS, opts.extraSecrets);
       opts.onLog?.('stdout', `[reapd] Smoke check SKIPPED: ${skipMsg}`);
       return {
         status: 'SKIPPED',
@@ -554,7 +570,7 @@ export async function runPlaywrightSmokeCheck(
     }
 
     const rawMsg = err instanceof Error ? err.message : String(err);
-    const sanitizedMsg = sanitizeSmokeErrorText(rawMsg, 400);
+    const sanitizedMsg = sanitizeSmokeErrorText(rawMsg, 400, opts.extraSecrets);
     const isTimeout =
       timeoutSignal.aborted || /timeout|timed out/i.test(rawMsg);
 
