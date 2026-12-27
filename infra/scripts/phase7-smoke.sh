@@ -39,9 +39,8 @@ API_PROD_IMAGE="reapd-api:phase7-smoke"
 WORKER_PROD_IMAGE="reapd-worker:phase7-smoke"
 TMP_APP_DIR=""
 TMP_BUILD_PROBE_DIR=""
-TMP_BK_SOCK_DIR=""
 BUILDKIT_SMOKE_CTR="reapd-buildkit-smoke"
-BUILDKIT_SMOKE_BUILDER="reapd-phase7-buildkit"
+BUILDKIT_SMOKE_VOL="reapd-phase7-bk-sock"
 BUILD_SMOKE_NET="reapd-build-net"
 BUILD_NET_CREATED="0"
 BUILD_PROBE_IMAGE="reapd-phase7-build-probe:smoke"
@@ -56,15 +55,15 @@ cleanup() {
   if [[ -n "$HOST_PROBE_PORT_FILE" && -f "$HOST_PROBE_PORT_FILE" ]]; then
     rm -f "$HOST_PROBE_PORT_FILE"
   fi
-  docker buildx rm -f "$BUILDKIT_SMOKE_BUILDER" >/dev/null 2>&1 || true
-  docker rm -f -v "$BUILDKIT_SMOKE_CTR" >/dev/null 2>&1 || true
+  docker rm -f -v "$BUILDKIT_SMOKE_CTR" "${BUILDKIT_SMOKE_CTR}-denied" >/dev/null 2>&1 || true
+  docker volume rm -f "$BUILDKIT_SMOKE_VOL" >/dev/null 2>&1 || true
   bash "$ROOT/infra/scripts/apply-network-isolation.sh" --remove >/dev/null 2>&1 || true
   if [[ "$BUILD_NET_CREATED" == "1" ]]; then
     docker network rm "$BUILD_SMOKE_NET" >/dev/null 2>&1 || true
   fi
   docker rm -f -v "$PR1_CONTAINER" "$PR2_CONTAINER" >/dev/null 2>&1 || true
   docker rmi -f "$IMAGE_TAG" "$BUILD_PROBE_IMAGE" "$API_PROD_IMAGE" "$WORKER_PROD_IMAGE" >/dev/null 2>&1 || true
-  for d in "$TMP_APP_DIR" "$TMP_BUILD_PROBE_DIR" "$TMP_BK_SOCK_DIR"; do
+  for d in "$TMP_APP_DIR" "$TMP_BUILD_PROBE_DIR"; do
     if [[ -n "$d" && -d "$d" ]]; then
       rm -rf "$d"
     fi
@@ -406,7 +405,11 @@ if [[ "$(uname -s)" == "Linux" ]]; then
   node -e "
     const fs = require('node:fs');
     const net = require('node:net');
-    const srv = net.createServer((s) => s.end('ok'));
+    const srv = net.createServer((s) => {
+      s.on('error', () => {});
+      s.end('ok');
+    });
+    srv.on('error', () => {});
     srv.listen(0, '0.0.0.0', () => {
       fs.writeFileSync(process.argv[1], String(srv.address().port));
     });
@@ -539,23 +542,32 @@ if [[ "$(uname -s)" == "Linux" ]]; then
   fi
 
   # Proof 1: Without the named `reapd-buildkit` AppArmor profile (using Docker's default AppArmor profile),
-  # rootless BuildKit MUST fail to start while `apparmor_restrict_unprivileged_userns=1`.
-  TMP_BK_SOCK_DIR="$(mktemp -d /tmp/reapd-phase7-bk-sock-XXXXXX)"
-  chmod 0777 "$TMP_BK_SOCK_DIR"
-  docker rm -f -v "$BUILDKIT_SMOKE_CTR" >/dev/null 2>&1 || true
-  if docker run --rm \
-    --name "${BUILDKIT_SMOKE_CTR}-denied" \
-    --network "$BUILD_SMOKE_NET" \
-    --security-opt seccomp=unconfined \
-    --security-opt systempaths=unconfined \
-    "$BUILDKIT_IMAGE" --version >/dev/null 2>&1; then
+  # rootless BuildKit MUST fail specifically with a userns/permission error (not any unrelated failure).
+  docker rm -f -v "$BUILDKIT_SMOKE_CTR" "${BUILDKIT_SMOKE_CTR}-denied" >/dev/null 2>&1 || true
+  DENIED_OUT=""
+  DENIED_RC=0
+  DENIED_OUT="$(
+    docker run --rm \
+      --name "${BUILDKIT_SMOKE_CTR}-denied" \
+      --network "$BUILD_SMOKE_NET" \
+      --security-opt seccomp=unconfined \
+      --security-opt systempaths=unconfined \
+      "$BUILDKIT_IMAGE" --version 2>&1
+  )" || DENIED_RC=$?
+  if [[ "$DENIED_RC" -eq 0 ]]; then
     echo "❌ FAIL: expected rootless BuildKit to fail without the reapd-buildkit AppArmor profile when apparmor_restrict_unprivileged_userns=1"
     exit 1
   fi
-  echo "   🔒 Confirmed rootless BuildKit is blocked without the reapd-buildkit AppArmor profile (apparmor_restrict_unprivileged_userns=1)"
+  if ! grep -Eiq 'operation not permitted|permission denied|unshare|user namespace|newuidmap|clone' <<<"$DENIED_OUT"; then
+    echo "❌ FAIL: rootless BuildKit failed without reapd-buildkit profile, but error was not a userns/permission denial (rc=$DENIED_RC):"
+    echo "$DENIED_OUT"
+    exit 1
+  fi
+  echo "   🔒 Confirmed rootless BuildKit is blocked with userns/permission error without reapd-buildkit profile (apparmor_restrict_unprivileged_userns=1)"
 
   # Proof 2: Load the named `reapd-buildkit` AppArmor profile (keeping userns restriction = 1)
-  # and prove rootless BuildKit starts cleanly under `--security-opt apparmor=reapd-buildkit`.
+  # and prove rootless BuildKit starts cleanly under `--security-opt apparmor=reapd-buildkit`,
+  # sharing a Docker named volume (`uid=1000`) with the production worker image (`uid=1000`).
   bash "$ROOT/infra/scripts/load-buildkit-apparmor.sh" --apply
   bash "$ROOT/infra/scripts/load-buildkit-apparmor.sh" --check
   if [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" != "1" ]]; then
@@ -563,6 +575,8 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     exit 1
   fi
 
+  docker volume rm -f "$BUILDKIT_SMOKE_VOL" >/dev/null 2>&1 || true
+  docker volume create "$BUILDKIT_SMOKE_VOL" >/dev/null
   docker run -d \
     --name "$BUILDKIT_SMOKE_CTR" \
     --network "$BUILD_SMOKE_NET" \
@@ -573,44 +587,80 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     --memory-swap 1024m \
     --pids-limit 256 \
     -v "$ROOT/infra/buildkit/buildkitd.toml:/etc/buildkit/buildkitd.toml:ro" \
-    -v "$TMP_BK_SOCK_DIR:/run/user/1000/buildkit" \
+    -v "$BUILDKIT_SMOKE_VOL:/run/user/1000/buildkit" \
     "$BUILDKIT_IMAGE" \
     --config /etc/buildkit/buildkitd.toml >/dev/null
 
+  BK_READY="0"
   for _ in {1..30}; do
-    if [[ -S "$TMP_BK_SOCK_DIR/buildkitd.sock" ]]; then
+    if docker exec "$BUILDKIT_SMOKE_CTR" buildctl --addr unix:///run/user/1000/buildkit/buildkitd.sock debug workers >/dev/null 2>&1; then
+      BK_READY="1"
       break
     fi
     sleep 0.5
   done
-  if [[ ! -S "$TMP_BK_SOCK_DIR/buildkitd.sock" ]]; then
-    echo "❌ FAIL: isolated buildkitd socket did not appear at $TMP_BK_SOCK_DIR/buildkitd.sock under apparmor=reapd-buildkit"
+  if [[ "$BK_READY" != "1" ]]; then
+    echo "❌ FAIL: isolated buildkitd did not become healthy under apparmor=reapd-buildkit"
     docker logs "$BUILDKIT_SMOKE_CTR" || true
     exit 1
   fi
   echo "   ✅ Confirmed rootless BuildKit started cleanly under apparmor=reapd-buildkit with apparmor_restrict_unprivileged_userns=1"
 
-  docker buildx rm -f "$BUILDKIT_SMOKE_BUILDER" >/dev/null 2>&1 || true
-  docker buildx create --driver remote --name "$BUILDKIT_SMOKE_BUILDER" "unix://$TMP_BK_SOCK_DIR/buildkitd.sock" >/dev/null
+  # Confirm unused 172.31.255.1 probe IP is not claimed by any Docker network or specific host route
+  UNUSED_172_IP="172.31.255.1"
+  DOCKER_NET_IDS="$(docker network ls -q)"
+  # shellcheck disable=SC2086
+  DOCKER_SUBNETS="$(docker network inspect $DOCKER_NET_IDS --format '{{range .IPAM.Config}}{{.Subnet}} {{end}}')"
+  node - "$UNUSED_172_IP" "$DOCKER_SUBNETS" <<'NODE_EOF'
+const [ip, subnetsRaw] = process.argv.slice(2);
+const toInt = (addr) => addr.split('.').reduce((acc, o) => ((acc << 8) | Number(o)) >>> 0, 0);
+const ipInt = toInt(ip);
+for (const cidr of subnetsRaw.trim().split(/\s+/).filter(Boolean)) {
+  const [net, prefixStr] = cidr.split('/');
+  if (!net || !prefixStr || net.includes(':')) continue;
+  const prefix = Number(prefixStr);
+  const mask = prefix === 0 ? 0 : (~0 << (32 - prefix)) >>> 0;
+  if ((ipInt & mask) === (toInt(net) & mask)) {
+    console.error(`❌ FAIL: ${ip} overlaps Docker network subnet ${cidr}`);
+    process.exit(1);
+  }
+}
+NODE_EOF
+  ROUTE_172="$(ip -o route get "$UNUSED_172_IP" 2>/dev/null || true)"
+  if [[ -z "$ROUTE_172" ]] || grep -Eq 'dev (br-|docker0|lo)\b' <<<"$ROUTE_172" || ip -o route show | grep -qE '^172\.31\.255\.'; then
+    echo "❌ FAIL: $UNUSED_172_IP is routed to a local/Docker interface or specific host route: $ROUTE_172"
+    exit 1
+  fi
+  echo "   🔎 Confirmed $UNUSED_172_IP is unused by Docker networks and host routes ($ROUTE_172)"
 
-  # Helper to read the exact packet counter on a `br-reapd-build` DROP rule in REAPD-EDGE-FWD
-  build_drop_pkts() {
-    local dst_cidr="$1"
-    sudo iptables -w 10 -L REAPD-EDGE-FWD -vnx \
-      | awk -v iface="br-reapd-build" -v dst="$dst_cidr" '$3 == "DROP" && $6 == iface && $9 == dst { sum += $1 } END { print sum + 0 }'
+  # Read exact packet counters via `iptables-save -c -t filter` (identical format on iptables-nft and iptables-legacy)
+  rule_drop_pkts() {
+    local rule_exact="$1"
+    sudo iptables-save -c -t filter \
+      | awk -v target="$rule_exact" '
+          $0 ~ /^\[[0-9]+:[0-9]+\] / {
+            rule = substr($0, index($0, " ") + 1)
+            if (rule == target) {
+              cnt = $1
+              sub(/^\[/, "", cnt)
+              sub(/:.*$/, "", cnt)
+              sum += cnt + 0
+            }
+          }
+          END { print sum + 0 }
+        '
   }
 
-  # Determine which private CIDR covers PG_CTRL_IP so we assert the exact DROP rule counter increments
-  PG_PRIVATE_CIDR="172.16.0.0/12"
-  case "$PG_CTRL_IP" in
-    10.*) PG_PRIVATE_CIDR="10.0.0.0/8" ;;
-    192.168.*) PG_PRIVATE_CIDR="192.168.0.0/16" ;;
-  esac
+  PKTS_10_BEFORE="$(rule_drop_pkts "-A REAPD-EDGE-FWD -d 10.0.0.0/8 -i br-reapd-build -j DROP")"
+  PKTS_172_BEFORE="$(rule_drop_pkts "-A REAPD-EDGE-FWD -d 172.16.0.0/12 -i br-reapd-build -j DROP")"
+  PKTS_192_BEFORE="$(rule_drop_pkts "-A REAPD-EDGE-FWD -d 192.168.0.0/16 -i br-reapd-build -j DROP")"
+  PKTS_100_BEFORE="$(rule_drop_pkts "-A REAPD-EDGE-FWD -d 100.64.0.0/10 -i br-reapd-build -j DROP")"
+  PKTS_169_BEFORE="$(rule_drop_pkts "-A REAPD-EDGE-FWD -d 169.254.0.0/16 -i br-reapd-build -j DROP")"
+  PKTS_IN_BEFORE="$(rule_drop_pkts "-A REAPD-EDGE-IN -i br-reapd-build -j DROP")"
 
-  META_PKTS_BEFORE="$(build_drop_pkts 169.254.0.0/16)"
-  PRIV_PKTS_BEFORE="$(build_drop_pkts "$PG_PRIVATE_CIDR")"
-
+  # Probe directory and Dockerfiles must be readable by uid=1000 inside $WORKER_PROD_IMAGE
   TMP_BUILD_PROBE_DIR="$(mktemp -d /tmp/reapd-phase7-build-probe-XXXXXX)"
+  chmod 0755 "$TMP_BUILD_PROBE_DIR"
   cat >"$TMP_BUILD_PROBE_DIR/Dockerfile" <<EOF
 FROM node:22-alpine
 RUN node -e ' \
@@ -618,6 +668,10 @@ RUN node -e ' \
   const targets = [ \
     ["postgres", "$PG_CTRL_IP", 5432], \
     ["socket-proxy", "$SP_CTRL_IP", 2375], \
+    ["unused-10", "10.255.255.1", 80], \
+    ["unused-172", "$UNUSED_172_IP", 80], \
+    ["unused-192", "192.168.255.1", 80], \
+    ["unused-cgnat", "100.64.0.1", 80], \
     ["host-gateway", "$BUILD_GW_IP", $HOST_PROBE_PORT], \
     ["metadata", "169.254.169.254", 80] \
   ]; \
@@ -633,43 +687,73 @@ RUN node -e ' \
     console.log("BUILD_ISOLATION_AND_PUBLIC_EGRESS_OK"); \
   })().catch((e) => { console.error(e.message); process.exit(1); });'
 EOF
-
-  docker buildx build \
-    --builder "$BUILDKIT_SMOKE_BUILDER" \
-    --build-arg BUILDKIT_CACHE_MOUNT_NS=Sandesh282/reapd \
-    --progress=plain \
-    --no-cache \
-    --load \
-    --tag "$BUILD_PROBE_IMAGE" \
-    "$TMP_BUILD_PROBE_DIR"
-
-  META_PKTS_AFTER="$(build_drop_pkts 169.254.0.0/16)"
-  PRIV_PKTS_AFTER="$(build_drop_pkts "$PG_PRIVATE_CIDR")"
-  if [[ "$META_PKTS_AFTER" -le "$META_PKTS_BEFORE" ]]; then
-    echo "❌ FAIL: expected br-reapd-build DROP counter for 169.254.0.0/16 to increase (before=$META_PKTS_BEFORE, after=$META_PKTS_AFTER)"
-    exit 1
-  fi
-  if [[ "$PRIV_PKTS_AFTER" -le "$PRIV_PKTS_BEFORE" ]]; then
-    echo "❌ FAIL: expected br-reapd-build DROP counter for $PG_PRIVATE_CIDR to increase (before=$PRIV_PKTS_BEFORE, after=$PRIV_PKTS_AFTER)"
-    exit 1
-  fi
-  echo "   🛡️  DROP counters increased on br-reapd-build: 169.254.0.0/16 ($META_PKTS_BEFORE -> $META_PKTS_AFTER), $PG_PRIVATE_CIDR ($PRIV_PKTS_BEFORE -> $PRIV_PKTS_AFTER)"
-
-  # Also verify offline --network=none build mode succeeds on self-contained Dockerfile
   cat >"$TMP_BUILD_PROBE_DIR/Dockerfile.offline" <<'EOF'
 FROM node:22-alpine
 RUN node -e 'console.log("OFFLINE_BUILD_OK")'
 EOF
-  docker buildx build \
-    --builder "$BUILDKIT_SMOKE_BUILDER" \
-    --progress=plain \
-    --no-cache \
-    --network none \
-    --file "$TMP_BUILD_PROBE_DIR/Dockerfile.offline" \
-    --load \
-    --tag "$BUILD_PROBE_IMAGE" \
-    "$TMP_BUILD_PROBE_DIR"
-  echo "✅ Verified BuildKit build-time RUN isolation (AppArmor userns proof + DROP counters + public registry HTTPS + --network=none)"
+  chmod 0644 "$TMP_BUILD_PROBE_DIR/Dockerfile" "$TMP_BUILD_PROBE_DIR/Dockerfile.offline"
+
+  # Run buildx create + both builds inside the SAME production worker container (uid=1000),
+  # matching the exact production topology: worker (uid=1000) -> buildkit_sock -> reapd-buildkit (uid=1000) -> socket-proxy (--load)
+  docker run --rm \
+    --network reapd-control-internal \
+    -e DOCKER_HOST=tcp://reapd-socket-proxy:2375 \
+    -v "$BUILDKIT_SMOKE_VOL:/run/buildkit" \
+    -v "$TMP_BUILD_PROBE_DIR:/probe:ro" \
+    --entrypoint sh \
+    "$WORKER_PROD_IMAGE" \
+    -eu -c "
+      docker buildx create --driver remote --name reapd-isolated-buildkit unix:///run/buildkit/buildkitd.sock >/dev/null
+      docker buildx build \
+        --builder reapd-isolated-buildkit \
+        --build-arg BUILDKIT_CACHE_MOUNT_NS=Sandesh282/reapd \
+        --progress=plain \
+        --no-cache \
+        --load \
+        --tag '$BUILD_PROBE_IMAGE' \
+        /probe
+      docker buildx build \
+        --builder reapd-isolated-buildkit \
+        --progress=plain \
+        --no-cache \
+        --network none \
+        --file /probe/Dockerfile.offline \
+        --load \
+        --tag '$BUILD_PROBE_IMAGE' \
+        /probe
+    "
+
+  # Confirm temporary host probe listener stayed alive through all post-isolation probes (non-vacuous check)
+  if ! kill -0 "$HOST_PROBE_PID" 2>/dev/null; then
+    echo "❌ FAIL: temporary host TCP probe listener exited prematurely before post-isolation checks completed"
+    exit 1
+  fi
+
+  PKTS_10_AFTER="$(rule_drop_pkts "-A REAPD-EDGE-FWD -d 10.0.0.0/8 -i br-reapd-build -j DROP")"
+  PKTS_172_AFTER="$(rule_drop_pkts "-A REAPD-EDGE-FWD -d 172.16.0.0/12 -i br-reapd-build -j DROP")"
+  PKTS_192_AFTER="$(rule_drop_pkts "-A REAPD-EDGE-FWD -d 192.168.0.0/16 -i br-reapd-build -j DROP")"
+  PKTS_100_AFTER="$(rule_drop_pkts "-A REAPD-EDGE-FWD -d 100.64.0.0/10 -i br-reapd-build -j DROP")"
+  PKTS_169_AFTER="$(rule_drop_pkts "-A REAPD-EDGE-FWD -d 169.254.0.0/16 -i br-reapd-build -j DROP")"
+  PKTS_IN_AFTER="$(rule_drop_pkts "-A REAPD-EDGE-IN -i br-reapd-build -j DROP")"
+
+  assert_counter_inc() {
+    local label="$1"
+    local before="$2"
+    local after="$3"
+    if [[ "$after" -le "$before" ]]; then
+      echo "❌ FAIL: expected br-reapd-build DROP counter for $label to increase (before=$before, after=$after)"
+      exit 1
+    fi
+  }
+  assert_counter_inc "10.0.0.0/8" "$PKTS_10_BEFORE" "$PKTS_10_AFTER"
+  assert_counter_inc "172.16.0.0/12" "$PKTS_172_BEFORE" "$PKTS_172_AFTER"
+  assert_counter_inc "192.168.0.0/16" "$PKTS_192_BEFORE" "$PKTS_192_AFTER"
+  assert_counter_inc "100.64.0.0/10" "$PKTS_100_BEFORE" "$PKTS_100_AFTER"
+  assert_counter_inc "169.254.0.0/16" "$PKTS_169_BEFORE" "$PKTS_169_AFTER"
+  assert_counter_inc "REAPD-EDGE-IN (host gateway)" "$PKTS_IN_BEFORE" "$PKTS_IN_AFTER"
+
+  echo "   🛡️  DROP counters increased on br-reapd-build: 10/8 ($PKTS_10_BEFORE->$PKTS_10_AFTER), 172.16/12 ($PKTS_172_BEFORE->$PKTS_172_AFTER), 192.168/16 ($PKTS_192_BEFORE->$PKTS_192_AFTER), 100.64/10 ($PKTS_100_BEFORE->$PKTS_100_AFTER), 169.254/16 ($PKTS_169_BEFORE->$PKTS_169_AFTER), INPUT ($PKTS_IN_BEFORE->$PKTS_IN_AFTER)"
+  echo "✅ Verified BuildKit build-time RUN isolation (worker uid=1000 -> buildkit_sock -> AppArmor userns proof + all DROP counters + public registry HTTPS + --network=none)"
 fi
 
 echo "✅ PASS: Phase 7a verification gate complete (prod Dockerfiles + compose + gVisor runsc + DOCKER-USER network isolation)"

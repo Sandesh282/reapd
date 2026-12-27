@@ -129,6 +129,7 @@ async function ensureRemoteBuilder(
   dockerHost: string,
   cwd: string,
   signal: AbortSignal,
+  runProcessFn: typeof runProcess = runProcess,
 ): Promise<string> {
   const existing = registeredBuilders.get(buildkitHost);
   if (existing) return existing;
@@ -136,7 +137,7 @@ async function ensureRemoteBuilder(
   const initPromise = (async () => {
     const env = { DOCKER_HOST: dockerHost };
     try {
-      await runProcess({
+      await runProcessFn({
         cmd: 'docker',
         args: ['buildx', 'inspect', ISOLATED_BUILDER_NAME],
         cwd,
@@ -150,7 +151,7 @@ async function ensureRemoteBuilder(
         throw inspectErr;
       }
       // Builder does not exist yet — register the remote driver endpoint
-      await runProcess({
+      await runProcessFn({
         cmd: 'docker',
         args: ['buildx', 'create', '--driver', 'remote', '--name', ISOLATED_BUILDER_NAME, buildkitHost],
         cwd,
@@ -197,6 +198,8 @@ export interface BuildImageOptions {
   signal: AbortSignal;
   /** Callback invoked for every build log line */
   onLog?: (stream: 'stdout' | 'stderr', line: string) => void;
+  /** Optional process runner override for unit tests; defaults to `runProcess`. */
+  runProcessImpl?: typeof runProcess;
 }
 
 export interface BuildImageResult {
@@ -360,8 +363,9 @@ export async function buildDockerImage(
   const buildTimeout = AbortSignal.timeout(timeoutMs);
   const combined = AbortSignal.any([opts.signal, buildTimeout]);
 
+  const runProcessFn = opts.runProcessImpl ?? runProcess;
   const builderName = buildkitHost
-    ? await ensureRemoteBuilder(buildkitHost, dockerHost, targetDir, combined)
+    ? await ensureRemoteBuilder(buildkitHost, dockerHost, targetDir, combined, runProcessFn)
     : undefined;
 
   // We shell out to the `docker` CLI rather than going through dockerode because
@@ -380,7 +384,7 @@ export async function buildDockerImage(
     targetDir,
   });
 
-  await runProcess({
+  await runProcessFn({
     cmd: 'docker',
     args,
     cwd: targetDir,
