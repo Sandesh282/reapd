@@ -1,0 +1,38 @@
+# infra/buildkit/buildkitd.toml
+# Hardened BuildKit daemon configuration for isolated Dockerfile RUN execution (Issue #36).
+#
+# Security & resource notes:
+#   - `insecure-entitlements` stays empty: `network.host` and `security.insecure` are disabled,
+#     so hostile PR Dockerfiles using `RUN --network=host` or `RUN --security=insecure` fail closed.
+#   - `[frontend."gateway.v0"] allowedRepositories` restricts external `# syntax=` frontends at the
+#     daemon layer to `docker.io/docker/dockerfile` (defense in depth alongside the worker's
+#     digest-pinned `BUILDKIT_SYNTAX` build arg). Note: a cold `buildkit_cache` volume requires
+#     Docker Hub access on the first build to pull the pinned frontend image (cached thereafter),
+#     and the pinned digest in `apps/worker/src/builder/image-builder.ts` must be bumped when
+#     picking up `docker/dockerfile` frontend security fixes.
+#   - `reservedSpace` is the minimum cache retained below which GC will not reclaim, and
+#     `maxUsedSpace` is the target ceiling above which GC reclaims cache during garbage collection.
+#     These control periodic GC ONLY — they are NOT a hard disk quota during an in-flight build
+#     step; a hard disk cap requires a size-bounded filesystem or volume quota on
+#     `/home/user/.local/share/buildkit`.
+
+debug = false
+insecure-entitlements = []
+
+[frontend."dockerfile.v0"]
+  enabled = true
+
+[frontend."gateway.v0"]
+  enabled = true
+  allowedRepositories = ["docker.io/docker/dockerfile"]
+
+[worker.oci]
+  enabled = true
+  max-parallelism = 2
+  gc = true
+  reservedSpace = "2GB"
+  maxUsedSpace = "10GB"
+  noProcessSandbox = false
+
+[worker.containerd]
+  enabled = false

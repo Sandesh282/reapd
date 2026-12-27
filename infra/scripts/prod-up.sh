@@ -89,8 +89,12 @@ elif [[ -n "$EFFECTIVE_KEY_PATH" ]]; then
   fi
 fi
 
-echo "🚀 [prod-up] Starting core infrastructure (socket-proxy, traefik, postgres, redis)..."
-docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d --wait socket-proxy traefik postgres redis
+echo "🛡️  [prod-up] Loading and verifying BuildKit AppArmor profile..."
+bash "$ROOT/infra/scripts/load-buildkit-apparmor.sh" --apply
+bash "$ROOT/infra/scripts/load-buildkit-apparmor.sh" --check
+
+echo "🚀 [prod-up] Starting core infrastructure (socket-proxy, traefik, postgres, redis, buildkit)..."
+docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d --wait socket-proxy traefik postgres redis buildkit
 
 # Reconcile Postgres role password on kept volumes before starting apps
 bash "$ROOT/infra/scripts/sync-postgres-password.sh"

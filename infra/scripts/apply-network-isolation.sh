@@ -29,6 +29,7 @@
 set -euo pipefail
 
 NETWORK_NAME="${REAPD_PREVIEW_NETWORK:-reapd-preview-edge}"
+BUILD_NETWORK_NAME="${REAPD_BUILD_NETWORK_NAME:-reapd-build-net}"
 TRAEFIK_CONTAINER="${REAPD_TRAEFIK_CONTAINER:-reapd-traefik}"
 MODE="${1:---apply}"
 
@@ -133,6 +134,18 @@ if [[ -z "$TRAEFIK_EDGE_IP" ]]; then
   fail "Could not determine IP of '$TRAEFIK_CONTAINER' on '$NETWORK_NAME'"
 fi
 
+BUILD_NET_ID="$(docker network inspect "$BUILD_NETWORK_NAME" --format '{{.Id}}' 2>/dev/null || true)"
+if [[ -z "$BUILD_NET_ID" ]]; then
+  fail "Docker network '$BUILD_NETWORK_NAME' not found. Start buildkit (or create $BUILD_NETWORK_NAME) before applying isolation."
+fi
+
+CUSTOM_BUILD_BRIDGE="$(docker network inspect "$BUILD_NETWORK_NAME" --format '{{index .Options "com.docker.network.bridge.name"}}' 2>/dev/null || true)"
+if [[ -n "$CUSTOM_BUILD_BRIDGE" && "$CUSTOM_BUILD_BRIDGE" != "<no value>" ]]; then
+  BUILD_BRIDGE_IF="$CUSTOM_BUILD_BRIDGE"
+else
+  BUILD_BRIDGE_IF="br-${BUILD_NET_ID:0:12}"
+fi
+
 # Single source of truth for both --apply and --check. Formatted identically to
 # `iptables -S` so --check compares complete chains (exact rules AND order).
 fwd_rules() {
@@ -145,11 +158,19 @@ fwd_rules() {
   done
   echo "-A $FWD_CHAIN -i $BRIDGE_IF -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN"
   echo "-A $FWD_CHAIN -o $BRIDGE_IF -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN"
+
+  echo "-A $FWD_CHAIN -i $BUILD_BRIDGE_IF -o $BUILD_BRIDGE_IF -j DROP"
+  for cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16; do
+    echo "-A $FWD_CHAIN -d $cidr -i $BUILD_BRIDGE_IF -j DROP"
+  done
+  echo "-A $FWD_CHAIN -i $BUILD_BRIDGE_IF -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN"
+  echo "-A $FWD_CHAIN -o $BUILD_BRIDGE_IF -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN"
   echo "-A $FWD_CHAIN -j RETURN"
 }
 
 in_rules() {
   echo "-A $IN_CHAIN -i $BRIDGE_IF -j DROP"
+  echo "-A $IN_CHAIN -i $BUILD_BRIDGE_IF -j DROP"
   echo "-A $IN_CHAIN -j RETURN"
 }
 
@@ -243,6 +264,12 @@ if command -v conntrack >/dev/null 2>&1; then
   EDGE_SUBNET="$(docker network inspect "$NETWORK_NAME" --format '{{(index .IPAM.Config 0).Subnet}}' 2>/dev/null || true)"
   if [[ -n "$EDGE_SUBNET" ]]; then
     $SUDO conntrack -D -s "$EDGE_SUBNET" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$BUILD_BRIDGE_IF" ]]; then
+    BUILD_SUBNET="$(docker network inspect "$BUILD_NETWORK_NAME" --format '{{(index .IPAM.Config 0).Subnet}}' 2>/dev/null || true)"
+    if [[ -n "$BUILD_SUBNET" ]]; then
+      $SUDO conntrack -D -s "$BUILD_SUBNET" >/dev/null 2>&1 || true
+    fi
   fi
 fi
 

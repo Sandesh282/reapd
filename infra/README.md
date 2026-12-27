@@ -50,8 +50,10 @@ This stack is **dev-only and not hardened for untrusted PR code**.
 
 ### Networks
 
-- `control-internal` — Fastify API, Worker, Reconciler, PostgreSQL, Redis, Socket Proxy. Isolated from preview containers.
-- `preview-edge` (`br-reapd-edge`) — Traefik and preview containers. Lateral (`preview <-> preview`), `preview -> host`, and `preview -> private/control-internal` traffic is dropped on Linux by `infra/scripts/apply-network-isolation.sh` (`DOCKER-USER` + `INPUT` chains).
+- `control-internal` — Fastify API, Worker, Reconciler, PostgreSQL, Redis, Socket Proxy. Isolated from preview containers and BuildKit.
+- `preview-edge` (`br-reapd-edge`, default `172.30.0.0/24`) — Traefik and preview containers. Lateral (`preview <-> preview`), `preview -> host`, and `preview -> private/control-internal` traffic is dropped on Linux by `infra/scripts/apply-network-isolation.sh` (`DOCKER-USER` + `INPUT` chains).
+- `build-net` (`br-reapd-build`, default `172.30.1.0/24`) — Isolated rootless `reapd-buildkit` daemon (`moby/buildkit:v0.35.2-rootless`). Attached to `build-net` only; `reapd-worker` connects solely via the shared `buildkit_sock` Unix socket volume at `/run/user/1000`. Lateral, private/metadata (`169.254.0.0/16`), and host `INPUT` traffic from `br-reapd-build` are dropped by `infra/scripts/apply-network-isolation.sh`.
+  - **Pinned Dockerfile frontend (`BUILDKIT_SYNTAX` + `gateway.v0` allowlist):** `infra/buildkit/buildkitd.toml` restricts `gateway.v0` to `docker.io/docker/dockerfile` and `reapd-worker` passes a digest-pinned `BUILDKIT_SYNTAX` (`PINNED_BUILDKIT_SYNTAX` in `apps/worker/src/builder/image-builder.ts`) so untrusted PR `# syntax=` directives cannot load arbitrary frontends or bypass `BUILDKIT_CACHE_MOUNT_NS`. A cold `buildkit_cache` volume requires Docker Hub access on the first build to fetch the pinned frontend image (cached thereafter), and operators must bump that digest when pulling in `docker/dockerfile` frontend security fixes.
 
 ### Production Deployment & Host Firewall Persistence (Linux)
 
@@ -74,4 +76,15 @@ Docker Compose (`infra/docker-compose.prod.yml`) cannot configure or persist hos
    bash infra/scripts/apply-network-isolation.sh --check
    ```
    `infra/docker-compose.prod.yml` pins `reapd-traefik` to a static IP (`${REAPD_TRAEFIK_EDGE_IP:-172.30.0.2}` on `${REAPD_PREVIEW_EDGE_SUBNET:-172.30.0.0/24}`) and mounts `infra/traefik/traefik.prod.yml` (which disables `api.dashboard` and `api.insecure`) so Traefik's firewall allow rule remains valid across container restarts and no unauthenticated Traefik API is exposed on `reapd-preview-edge`.
+
+4. **Upgrading an existing production host (subnet & systemd unit changes):**
+   If `reapd-build-net` was previously created on `172.31.0.0/24` or an older `reapd-network-isolation.service` is installed, recreate `reapd-build-net`, re-copy the systemd unit, and reload systemd before running `prod-up.sh`:
+   ```bash
+   docker compose --env-file .env -f infra/docker-compose.prod.yml stop buildkit
+   docker compose --env-file .env -f infra/docker-compose.prod.yml rm -f buildkit
+   docker network rm reapd-build-net
+   sudo cp infra/systemd/reapd-network-isolation.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   bash infra/scripts/prod-up.sh
+   ```
 

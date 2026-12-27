@@ -3,11 +3,252 @@
 // streaming stdout/stderr lines in real time and aborting immediately if superseded.
 
 import { access, realpath, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { isAbsolute, join, sep } from 'node:path';
 import { AbortError } from '@reapd/docker-client';
 import { runProcess } from './run-process.js';
 
 const DEFAULT_BUILD_TIMEOUT_MS = 5 * 60 * 1000;
+
+export type BuildNetworkMode = 'default' | 'none';
+
+const VALID_BUILDKIT_UNIX_PATTERN = /^unix:\/\/\/[a-zA-Z0-9._/@-]+$/;
+const VALID_BUILDKIT_TCP_PATTERN = /^tcp:\/\/[a-zA-Z0-9._-]+:\d{1,5}$/;
+
+/**
+ * Digest-pinned official Dockerfile frontend forced via `--build-arg BUILDKIT_SYNTAX` on the
+ * isolated remote builder so untrusted PR `# syntax=` lines cannot load arbitrary frontends or
+ * bypass `BUILDKIT_CACHE_MOUNT_NS`. Paired with `[frontend."gateway.v0"] allowedRepositories`
+ * in `infra/buildkit/buildkitd.toml`.
+ *
+ * Operational notes:
+ * - A cold `buildkit_cache` volume needs Docker Hub access on the first build to fetch this image.
+ * - Bump this tag and digest when adopting `docker/dockerfile` frontend security fixes.
+ */
+export const PINNED_BUILDKIT_SYNTAX =
+  'docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183';
+
+const ISOLATED_BUILDER_NAME = 'reapd-isolated-buildkit';
+const BUILDER_SETUP_TIMEOUT_MS = 30_000;
+const registeredBuilders = new Map<string, Promise<string>>();
+
+/**
+ * Parses and validates `REAPD_BUILD_NETWORK` (`default` | `none`).
+ * Fails closed on any other value (including `host`), so an operator typo or
+ * override can never widen build-time network access.
+ */
+export function parseBuildNetworkMode(
+  raw: string | undefined = process.env['REAPD_BUILD_NETWORK'],
+): BuildNetworkMode {
+  const normalized = (raw ?? '').trim().toLowerCase();
+  if (!normalized || normalized === 'default') return 'default';
+  if (normalized === 'none') return 'none';
+  throw new Error(
+    `Invalid REAPD_BUILD_NETWORK="${raw}": expected "default" or "none"`,
+  );
+}
+
+/**
+ * Parses and validates `REAPD_BUILDKIT_HOST` (e.g. `unix:///run/user/1000/buildkit/buildkitd.sock`).
+ * In production (`NODE_ENV=production`), fails closed when unset and requires a `unix://`
+ * socket endpoint (unauthenticated `tcp://` is disallowed in production).
+ */
+export function parseBuildkitHost(
+  env: Record<string, string | undefined> = process.env,
+): string | undefined {
+  const raw = env['REAPD_BUILDKIT_HOST']?.trim();
+  const isProd = (env['NODE_ENV'] ?? '').trim().toLowerCase() === 'production';
+
+  if (!raw) {
+    if (isProd) {
+      throw new Error(
+        'REAPD_BUILDKIT_HOST is required in production so Dockerfile RUN steps execute in the isolated BuildKit daemon',
+      );
+    }
+    return undefined;
+  }
+
+  if (VALID_BUILDKIT_UNIX_PATTERN.test(raw)) {
+    return raw;
+  }
+  if (!isProd && VALID_BUILDKIT_TCP_PATTERN.test(raw)) {
+    return raw;
+  }
+  if (isProd && VALID_BUILDKIT_TCP_PATTERN.test(raw)) {
+    throw new Error(
+      `Invalid REAPD_BUILDKIT_HOST="${raw}": production requires a unix:/// socket endpoint (unauthenticated tcp:// is disallowed)`,
+    );
+  }
+  throw new Error(
+    `Invalid REAPD_BUILDKIT_HOST="${raw}": expected a unix:///path${isProd ? '' : ' or tcp://host:port'} endpoint`,
+  );
+}
+
+const VALID_CACHE_NAMESPACE_PATTERN = /^[a-zA-Z0-9._/-]{1,256}$/;
+
+/**
+ * Builds the argv array for `docker build` (local dev) or `docker buildx build --load`
+ * (isolated remote BuildKit daemon). Never emits `--allow` entitlements.
+ *
+ * On the isolated remote builder (`builderName` set), forces
+ * `--build-arg BUILDKIT_SYNTAX=<PINNED_BUILDKIT_SYNTAX>` (digest-pinned official
+ * `docker/dockerfile` frontend) so untrusted PR `# syntax=` frontends are overridden and
+ * `BUILDKIT_CACHE_MOUNT_NS` is enforced.
+ */
+export function buildDockerArgs(opts: {
+  builderName?: string;
+  buildNetwork: BuildNetworkMode;
+  dockerfilePath: string;
+  cacheNamespace?: string;
+  imageTag: string;
+  deploymentId: string;
+  subdomain?: string;
+  targetDir: string;
+}): string[] {
+  let cacheNsArgs: string[] = [];
+  if (opts.cacheNamespace !== undefined) {
+    const ns = opts.cacheNamespace.trim();
+    if (!VALID_CACHE_NAMESPACE_PATTERN.test(ns)) {
+      throw new Error(
+        `Invalid cacheNamespace "${opts.cacheNamespace}": must match ${VALID_CACHE_NAMESPACE_PATTERN}`,
+      );
+    }
+    cacheNsArgs = ['--build-arg', `BUILDKIT_CACHE_MOUNT_NS=${ns}`];
+  }
+
+  const syntaxArgs = opts.builderName
+    ? ['--build-arg', `BUILDKIT_SYNTAX=${PINNED_BUILDKIT_SYNTAX}`]
+    : [];
+
+  const commonFlags = [
+    '--progress=plain',
+    ...(opts.buildNetwork === 'none' ? ['--network', 'none'] : []),
+    '--file',
+    opts.dockerfilePath,
+    ...syntaxArgs,
+    ...cacheNsArgs,
+    '--tag',
+    opts.imageTag,
+    '--label',
+    'reapd.managed=true',
+    '--label',
+    `reapd.deployment_id=${opts.deploymentId}`,
+    ...(opts.subdomain ? ['--label', `reapd.subdomain=${opts.subdomain}`] : []),
+    opts.targetDir,
+  ];
+
+  if (opts.builderName) {
+    return ['buildx', 'build', '--builder', opts.builderName, '--load', ...commonFlags];
+  }
+
+  return ['build', ...commonFlags];
+}
+
+/**
+ * Awaits a shared builder-setup promise while respecting this caller's cancellation signal
+ * (`AbortError`) and build timeout signal (normal timeout `Error`) independently, without
+ * cancelling the underlying setup for other concurrent jobs.
+ */
+function awaitBuilderSetup<T>(
+  pending: Promise<T>,
+  callerSignal: AbortSignal,
+  buildTimeoutSignal: AbortSignal,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = (): void => {
+      callerSignal.removeEventListener('abort', onCancel);
+      buildTimeoutSignal.removeEventListener('abort', onTimeout);
+    };
+    const onCancel = (): void => {
+      cleanup();
+      reject(new AbortError('Image build aborted while preparing isolated BuildKit builder'));
+    };
+    const onTimeout = (): void => {
+      cleanup();
+      reject(new Error('Image build timed out while preparing isolated BuildKit builder'));
+    };
+
+    if (callerSignal.aborted) {
+      pending.catch(() => {});
+      onCancel();
+      return;
+    }
+    if (buildTimeoutSignal.aborted) {
+      pending.catch(() => {});
+      onTimeout();
+      return;
+    }
+
+    callerSignal.addEventListener('abort', onCancel, { once: true });
+    buildTimeoutSignal.addEventListener('abort', onTimeout, { once: true });
+
+    pending.then(
+      (val) => {
+        cleanup();
+        resolve(val);
+      },
+      (err: unknown) => {
+        cleanup();
+        reject(err);
+      },
+    );
+  });
+}
+
+/**
+ * Ensures the named `docker buildx` remote builder pointing at `buildkitHost` exists.
+ * Serialized per `buildkitHost` via a shared in-flight promise under its own dedicated
+ * setup timeout (`BUILDER_SETUP_TIMEOUT_MS`), while each caller honors its own abort/timeout
+ * signal independently so cancelling one job never aborts another job waiting on setup.
+ */
+async function ensureRemoteBuilder(
+  buildkitHost: string,
+  dockerHost: string,
+  callerSignal: AbortSignal,
+  buildTimeoutSignal: AbortSignal,
+  runProcessFn: typeof runProcess = runProcess,
+): Promise<string> {
+  let initPromise = registeredBuilders.get(buildkitHost);
+  if (!initPromise) {
+    const setupSignal = AbortSignal.timeout(BUILDER_SETUP_TIMEOUT_MS);
+    const setupCwd = tmpdir();
+    initPromise = (async () => {
+      const env = { DOCKER_HOST: dockerHost };
+      try {
+        await runProcessFn({
+          cmd: 'docker',
+          args: ['buildx', 'inspect', ISOLATED_BUILDER_NAME],
+          cwd: setupCwd,
+          env,
+          signal: setupSignal,
+          onLog: undefined,
+        });
+        return ISOLATED_BUILDER_NAME;
+      } catch (inspectErr) {
+        if (setupSignal.aborted) {
+          throw inspectErr;
+        }
+        // Builder does not exist yet — register the remote driver endpoint
+        await runProcessFn({
+          cmd: 'docker',
+          args: ['buildx', 'create', '--driver', 'remote', '--name', ISOLATED_BUILDER_NAME, buildkitHost],
+          cwd: setupCwd,
+          env,
+          signal: setupSignal,
+          onLog: undefined,
+        });
+        return ISOLATED_BUILDER_NAME;
+      }
+    })().catch((err) => {
+      registeredBuilders.delete(buildkitHost);
+      throw err;
+    });
+
+    registeredBuilders.set(buildkitHost, initPromise);
+  }
+
+  return awaitBuilderSetup(initPromise, callerSignal, buildTimeoutSignal);
+}
 
 export interface BuildImageOptions {
   /** Absolute path to the cloned repository root directory */
@@ -28,10 +269,17 @@ export interface BuildImageOptions {
    * has been removed.
    */
   subdomain?: string;
+  /**
+   * Optional per-repository cache mount namespace (`BUILDKIT_CACHE_MOUNT_NS`, e.g. `owner/repo`).
+   * Scopes standard `docker/dockerfile` `RUN --mount=type=cache` IDs on the shared BuildKit daemon.
+   */
+  cacheNamespace?: string;
   /** Cancellation signal */
   signal: AbortSignal;
   /** Callback invoked for every build log line */
   onLog?: (stream: 'stdout' | 'stderr', line: string) => void;
+  /** Optional process runner override for unit tests; defaults to `runProcess`. */
+  runProcessImpl?: typeof runProcess;
 }
 
 export interface BuildImageResult {
@@ -188,31 +436,35 @@ export async function buildDockerImage(
     process.env['DOCKER_HOST'] ??
     `tcp://${process.env['DOCKER_PROXY_HOST'] ?? '127.0.0.1'}:${process.env['DOCKER_PROXY_PORT'] ?? '2375'}`;
 
-  // We shell out to the `docker` CLI rather than going through dockerode because
-  // dockerode has no native BuildKit support — it speaks the old Image Build API
-  // which doesn't support cache mounts, multi-stage progress, or the /grpc control
-  // plane that BuildKit requires. The `docker` CLI must therefore be present on the
-  // worker host (documented in infra/README.md and the Phase 7 worker Dockerfile).
-  const args = [
-    'build',
-    '--progress=plain',
-    '--file',
-    dockerfilePath,
-    '--tag',
-    opts.imageTag,
-    '--label',
-    'reapd.managed=true',
-    '--label',
-    `reapd.deployment_id=${opts.deploymentId}`,
-    ...(opts.subdomain ? ['--label', `reapd.subdomain=${opts.subdomain}`] : []),
-    targetDir,
-  ];
+  const buildNetwork = parseBuildNetworkMode(process.env['REAPD_BUILD_NETWORK']);
+  const buildkitHost = parseBuildkitHost(process.env);
 
   const timeoutMs = opts.buildTimeoutMs ?? DEFAULT_BUILD_TIMEOUT_MS;
   const buildTimeout = AbortSignal.timeout(timeoutMs);
   const combined = AbortSignal.any([opts.signal, buildTimeout]);
 
-  await runProcess({
+  const runProcessFn = opts.runProcessImpl ?? runProcess;
+  const builderName = buildkitHost
+    ? await ensureRemoteBuilder(buildkitHost, dockerHost, opts.signal, buildTimeout, runProcessFn)
+    : undefined;
+
+  // We shell out to the `docker` CLI rather than going through dockerode because
+  // dockerode has no native BuildKit support — it speaks the old Image Build API
+  // which doesn't support cache mounts, multi-stage progress, or the /grpc control
+  // plane that BuildKit requires. In production (`REAPD_BUILDKIT_HOST` set), builds
+  // target the isolated `reapd-buildkit` daemon via `docker buildx build --load`.
+  const args = buildDockerArgs({
+    ...(builderName ? { builderName } : {}),
+    buildNetwork,
+    dockerfilePath,
+    ...(opts.cacheNamespace ? { cacheNamespace: opts.cacheNamespace } : {}),
+    imageTag: opts.imageTag,
+    deploymentId: opts.deploymentId,
+    ...(opts.subdomain ? { subdomain: opts.subdomain } : {}),
+    targetDir,
+  });
+
+  await runProcessFn({
     cmd: 'docker',
     args,
     cwd: targetDir,

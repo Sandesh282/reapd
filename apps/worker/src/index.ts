@@ -16,6 +16,7 @@ import {
   parseReapdStuckThresholdMinutes,
   type DeploymentStatus,
 } from '@reapd/types';
+import { parseBuildkitHost, parseBuildNetworkMode } from './builder/image-builder.js';
 import { abortAllActiveBuilds, buildJobHandler, type BuildJobPayload } from './jobs/build.js';
 import { startIsolationGate, type IsolationGateHandle } from './isolation-gate.js';
 import { redactSecrets } from './logs/log-sink.js';
@@ -93,12 +94,14 @@ if (isMainModule) {
   try {
     if (enableWorker) {
       parseReapdHostCeilings(process.env);
+      parseBuildkitHost(process.env);
+      parseBuildNetworkMode(process.env['REAPD_BUILD_NETWORK']);
     } else if (enableReconciler) {
       parseReapdStuckThresholdMinutes(process.env);
     }
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
-    console.error(`❌ Invalid host ceiling / stuck-threshold configuration: ${msg}`);
+    console.error(`❌ Invalid worker / BuildKit configuration: ${msg}`);
     process.exit(1);
   }
   const queueName = process.env['REAPD_BUILD_QUEUE'] ?? 'build';
