@@ -248,6 +248,36 @@ Key variables:
 | `REAPD_DASHBOARD_PUBLIC_URL` | Public URL of the dashboard (embedded in PR comments) |
 | `REAPD_SMOKE_REQUIRED` | `true` to fail deployments when smoke check is `SKIPPED` |
 | `REAPD_CHROMIUM_NO_SANDBOX` | `1` to pass `--no-sandbox` when running as root (CI) |
+| `REAPD_MAX_MEMORY_MB` | Host ceiling for `reapd.json` `resources.memoryMb` (default `2048`) |
+| `REAPD_MAX_CPUS` | Host ceiling for `reapd.json` `resources.cpus` (default `2`, capped to host CPU count) |
+| `REAPD_MAX_PIDS` | Host ceiling for `reapd.json` `resources.pids` (default `512`) |
+| `REAPD_MAX_BUILD_TIMEOUT_SEC` | Host ceiling for `reapd.json` `buildTimeoutSec` (default `900`, must fit inside reconciler stuck window) |
+| `REAPD_MAX_HEALTH_TIMEOUT_SEC` | Host ceiling for `reapd.json` `healthTimeoutSec` (default `120`, must fit inside reconciler stuck window) |
+
+### Per-Repository Manifest (`reapd.json`)
+
+Target repositories can optionally commit a `reapd.json` at the repository root to customize build paths, routing port, readiness/smoke paths, and container resource limits (requests above host `REAPD_MAX_*` ceilings are clamped automatically and logged to the build stream):
+
+```json
+{
+  "dockerfile": "docker/Dockerfile.web",
+  "context": "services/web",
+  "port": 8181,
+  "healthPath": "/readyz",
+  "healthTimeoutSec": 60,
+  "buildTimeoutSec": 600,
+  "resources": {
+    "memoryMb": 1024,
+    "cpus": 1,
+    "pids": 256
+  },
+  "smoke": {
+    "path": "/app"
+  }
+}
+```
+
+`context` and an explicit `dockerfile` resolve relative to the **repository root** (matching `docker build --file docker/Dockerfile.web services/web`). When `dockerfile` is omitted, reapd uses `<context>/Dockerfile`. Other defaults are context `.`, port `3000`, `GET /health` (`30s`), `300s` build timeout, `512 MB` RAM (zero swap), `0.5 vCPU`, `100` PIDs, and smoke path `/`.
 
 ### 3. Start the infrastructure
 

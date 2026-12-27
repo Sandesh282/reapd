@@ -33,10 +33,12 @@ jobs:
       - name: Check required unit & integration test suites exist
         run: |
           REQUIRED_TESTS=(
+            "packages/types/src/schemas/reapd-config.test.ts"
             "packages/docker-client/src/client.test.ts"
             "packages/docker-client/src/log-demux.test.ts"
             "packages/db/src/repositories/deployments.test.ts"
             "apps/worker/src/builder/git-clone.test.ts"
+            "apps/worker/src/builder/reapd-config.test.ts"
             "apps/worker/src/isolation-gate.test.ts"
             "apps/worker/src/logs/log-sink.test.ts"
             "apps/worker/src/reconciler/reconciler.test.ts"
@@ -50,6 +52,21 @@ jobs:
               exit 1
             fi
           done
+
+  types_unit_tests:
+    name: Unit tests (@reapd/types)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 50
+
+      - name: Set up Node & dependencies
+        uses: ./.github/actions/setup-node-and-deps
+
+      - name: Run @reapd/types unit tests
+        run: npm run test --workspace @reapd/types
 
   docker_client_unit_tests:
     name: Unit tests (@reapd/docker-client)
@@ -137,6 +154,7 @@ jobs:
     name: Check that all backend unit tests pass
     needs:
       - verify_associated_test_files
+      - types_unit_tests
       - docker_client_unit_tests
       - worker_unit_tests
       - api_unit_tests

@@ -21,6 +21,7 @@ TEST_REPO_ID=999301
 TEST_PR_NUMBER=301
 DELIVERY_INSTALL="$(node -e 'console.log(crypto.randomUUID())')"
 DELIVERY_PR="$(node -e 'console.log(crypto.randomUUID())')"
+DELIVERY_PR_MANIFEST="$(node -e 'console.log(crypto.randomUUID())')"
 API_PID=""
 WORKER_PID=""
 
@@ -42,7 +43,7 @@ cleanup() {
   done
   docker exec -i reapd-redis sh -c "redis-cli --scan --pattern 'bull:$TEST_QUEUE*' | xargs -r redis-cli del" >/dev/null 2>&1 || true
   docker exec -i reapd-postgres psql -U reapd -d reapd -q <<SQL >/dev/null 2>&1 || true
-DELETE FROM webhook_deliveries WHERE delivery_id IN ('$DELIVERY_INSTALL', '$DELIVERY_PR');
+DELETE FROM webhook_deliveries WHERE delivery_id IN ('$DELIVERY_INSTALL', '$DELIVERY_PR', '$DELIVERY_PR_MANIFEST');
 DELETE FROM repositories WHERE github_repo_id = $TEST_REPO_ID;
 SQL
 }
@@ -200,7 +201,7 @@ fi
 
 # ── 7. Start BullMQ worker and wait for LIVE ─────────────────────────────────
 echo "👷 Starting BullMQ worker to process the queued build..."
-REAPD_REPO_URL_OVERRIDE="$TMP_REPO" REAPD_BUILD_QUEUE="$TEST_QUEUE" \
+REAPD_REPO_URL_OVERRIDE="$TMP_REPO" REAPD_BUILD_QUEUE="$TEST_QUEUE" REAPD_MAX_MEMORY_MB=768 \
   node --import tsx "$ROOT/apps/worker/src/index.ts" >"$WORKER_LOG" 2>&1 &
 WORKER_PID=$!
 
@@ -268,4 +269,157 @@ if grep -q '\[log-sink\]' "$WORKER_LOG"; then
 fi
 echo "📡 Redis stream $STREAM_KEY verified (len=$STREAM_LEN, mem=${STREAM_MEM}B, ttl=${STREAM_TTL}s, first='-> BUILDING', tail='end:LIVE')"
 
-echo "✅ PASS: Phase 3 verification gate complete (HMAC -> idempotency -> BullMQ -> BuildKit -> Traefik LIVE -> audit trail)"
+# ── 9. Verify per-repo reapd.json manifest (non-root Dockerfile, port 8181, /readyz, clamping, smoke.path)
+echo "📋 Committing reapd.json manifest fixture (docker/Dockerfile.app, context=services/web, port=8181, /readyz, memoryMb=4096 clamped to 768)..."
+git -C "$TMP_REPO" rm -q Dockerfile server.js
+mkdir -p "$TMP_REPO/docker" "$TMP_REPO/services/web"
+
+cat > "$TMP_REPO/docker/Dockerfile.app" <<'EOF'
+FROM node:22-alpine
+WORKDIR /app
+COPY server.js ./
+EXPOSE 8181
+CMD ["node", "server.js"]
+EOF
+
+cat > "$TMP_REPO/services/web/server.js" <<'EOF'
+const http = require('node:http');
+http.createServer((req, res) => {
+  if (req.url === '/readyz') {
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    return res.end('ready');
+  }
+  if (req.url === '/app') {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    return res.end('<!doctype html><html><body><h1>reapd-phase3-manifest-8181</h1></body></html>');
+  }
+  if (req.url === '/') {
+    // Deliberately emits a console.error on '/' so if smoke.path ('/app') were ignored, Playwright smoke would FAIL
+    res.writeHead(200, { 'content-type': 'text/html' });
+    return res.end('<!doctype html><html><body><h1>wrong-root</h1><script>console.error("root-probed-instead-of-smoke-path");</script></body></html>');
+  }
+  res.writeHead(404, { 'content-type': 'text/plain' });
+  res.end('not found');
+}).listen(8181, '0.0.0.0');
+EOF
+
+cat > "$TMP_REPO/reapd.json" <<'EOF'
+{
+  "dockerfile": "docker/Dockerfile.app",
+  "context": "services/web",
+  "port": 8181,
+  "healthPath": "/readyz",
+  "healthTimeoutSec": 45,
+  "buildTimeoutSec": 180,
+  "resources": {
+    "memoryMb": 4096,
+    "cpus": 0.75,
+    "pids": 128
+  },
+  "smoke": {
+    "path": "/app"
+  }
+}
+EOF
+
+git -C "$TMP_REPO" add -A
+git -C "$TMP_REPO" commit -q -m "phase3 reapd.json manifest fixture"
+MANIFEST_SHA="$(git -C "$TMP_REPO" rev-parse HEAD)"
+
+MANIFEST_PAYLOAD="$(cat <<JSON
+{
+  "action": "synchronize",
+  "number": $TEST_PR_NUMBER,
+  "pull_request": {
+    "number": $TEST_PR_NUMBER,
+    "title": "Phase 3 smoke PR",
+    "state": "open",
+    "user": { "login": "Sandesh282", "id": 1 },
+    "head": { "sha": "$MANIFEST_SHA", "ref": "phase/3-smoke", "repo": { "id": $TEST_REPO_ID, "full_name": "Sandesh282/reapd" } },
+    "base": { "sha": "$TARGET_SHA", "ref": "main", "repo": { "id": $TEST_REPO_ID, "full_name": "Sandesh282/reapd" } },
+    "merged": false,
+    "draft": false
+  },
+  "repository": {
+    "id": $TEST_REPO_ID,
+    "name": "reapd",
+    "full_name": "Sandesh282/reapd",
+    "owner": { "login": "Sandesh282", "id": 1 },
+    "private": false,
+    "default_branch": "main"
+  },
+  "installation": { "id": 55501 },
+  "sender": { "login": "Sandesh282", "id": 1 }
+}
+JSON
+)"
+MANIFEST_SIG="$(sign_payload "$MANIFEST_PAYLOAD")"
+
+curl -fsS -X POST "http://127.0.0.1:$API_PORT/webhooks/github" \
+  -H "Content-Type: application/json" \
+  -H "X-GitHub-Event: pull_request" \
+  -H "X-GitHub-Delivery: $DELIVERY_PR_MANIFEST" \
+  -H "X-Hub-Signature-256: $MANIFEST_SIG" \
+  -d "$MANIFEST_PAYLOAD" >/dev/null
+
+GEN2_STATUS=""
+for _ in {1..120}; do
+  GEN2_STATUS="$(docker exec -i reapd-postgres psql -U reapd -d reapd -tAq -c \
+    "SELECT status FROM deployments WHERE subdomain = 'pr-$TEST_PR_NUMBER' AND generation = 2 LIMIT 1;")"
+  if [[ "$GEN2_STATUS" == "LIVE" || "$GEN2_STATUS" == "FAILED" || "$GEN2_STATUS" == "SUPERSEDED" ]]; then
+    break
+  fi
+  sleep 1
+done
+
+if [[ "$GEN2_STATUS" != "LIVE" ]]; then
+  echo "❌ FAIL: expected Generation 2 (reapd.json manifest) deployment to reach LIVE, got '$GEN2_STATUS'"
+  cat "$WORKER_LOG"
+  exit 1
+fi
+
+MANIFEST_BODY="$(curl -fsSL "https://pr-$TEST_PR_NUMBER.preview.localhost/app")"
+if [[ "$MANIFEST_BODY" != *"reapd-phase3-manifest-8181"* ]]; then
+  echo "❌ FAIL: expected '/app' on port 8181 to serve 'reapd-phase3-manifest-8181', got '$MANIFEST_BODY'"
+  exit 1
+fi
+
+INSPECT_LIMITS="$(docker inspect "reapd-pr-$TEST_PR_NUMBER" --format '{{.HostConfig.Memory}}:{{.HostConfig.MemorySwap}}:{{.HostConfig.NanoCpus}}:{{.HostConfig.PidsLimit}}')"
+EXPECTED_BYTES=$((768 * 1024 * 1024))
+if [[ "$INSPECT_LIMITS" != "$EXPECTED_BYTES:$EXPECTED_BYTES:750000000:128" ]]; then
+  echo "❌ FAIL: expected clamped container limits '$EXPECTED_BYTES:$EXPECTED_BYTES:750000000:128', got '$INSPECT_LIMITS'"
+  exit 1
+fi
+
+GEN2_ID="$(docker exec -i reapd-postgres psql -U reapd -d reapd -tAq -c \
+  "SELECT id FROM deployments WHERE subdomain = 'pr-$TEST_PR_NUMBER' AND generation = 2 LIMIT 1;")"
+GEN2_SMOKE_STATUS="$(docker exec -i reapd-postgres psql -U reapd -d reapd -tAqc \
+  "SELECT t.status FROM test_runs t JOIN deployments d ON d.id = t.deployment_id WHERE d.subdomain = 'pr-$TEST_PR_NUMBER' AND d.generation = 2;")"
+if [[ "$GEN2_SMOKE_STATUS" != "PASSED" ]]; then
+  echo "❌ FAIL: expected Generation 2 smoke.path ('/app') check to record PASSED, got '$GEN2_SMOKE_STATUS'"
+  cat "$WORKER_LOG"
+  exit 1
+fi
+GEN2_API_DETAIL="$(curl -fsSL "http://127.0.0.1:$API_PORT/api/deployments/$GEN2_ID")"
+node -e '
+  const assert = require("node:assert/strict");
+  const { deployment } = JSON.parse(process.argv[1]);
+  assert.equal(deployment.previewUrl, "https://pr-301.preview.localhost/app");
+  assert.equal(deployment.testRun?.testedPath, "/app");
+' "$GEN2_API_DETAIL"
+for _ in {1..20}; do
+  GEN2_LAST="$(docker exec -i reapd-redis redis-cli XREVRANGE "logs:build:$GEN2_ID" + - COUNT 1)"
+  if [[ "$GEN2_LAST" == *"end:LIVE"* ]]; then
+    break
+  fi
+  sleep 0.5
+done
+GEN2_STREAM="$(docker exec -i reapd-redis redis-cli XRANGE "logs:build:$GEN2_ID" - +)"
+if [[ "$GEN2_STREAM" != *"Loaded reapd.json"* ]] || [[ "$GEN2_STREAM" != *"Clamped reapd.json resources.memoryMb (4096 -> 768)"* ]]; then
+  echo "❌ FAIL: expected Generation 2 build stream to log reapd.json load and memory clamping notice"
+  echo "$GEN2_STREAM"
+  exit 1
+fi
+echo "✅ Verified reapd.json manifest E2E (docker/Dockerfile.app + context=services/web + port 8181 + /readyz + smoke.path=/app + 768MB clamp)"
+
+echo "✅ PASS: Phase 3 verification gate complete (HMAC -> idempotency -> BullMQ -> BuildKit -> Traefik LIVE -> audit trail -> reapd.json manifest)"

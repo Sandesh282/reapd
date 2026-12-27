@@ -267,7 +267,11 @@ test('transitionDeploymentStatus: stale generation, terminal early-exit, LIVE re
     const reopenDeployId = reopenIngest.newDeploymentId!;
     await transitionDeploymentStatus(db, { deploymentId: reopenDeployId, toStatus: 'BUILDING' });
     await transitionDeploymentStatus(db, { deploymentId: reopenDeployId, toStatus: 'STARTING' });
-    await transitionDeploymentStatus(db, { deploymentId: reopenDeployId, toStatus: 'TESTING' });
+    await transitionDeploymentStatus(db, {
+      deploymentId: reopenDeployId,
+      toStatus: 'TESTING',
+      reason: 'Smoke check path: /app',
+    });
     await transitionDeploymentStatus(db, { deploymentId: reopenDeployId, toStatus: 'LIVE' });
 
     const dClose = randomUUID();
@@ -298,10 +302,13 @@ test('transitionDeploymentStatus: stale generation, terminal early-exit, LIVE re
     assert.ok(recentForPr.length >= 1, 'listRecentDeployments should return deployments for repo + pr');
     assert.equal(recentForPr[0]?.prNumber, TEST_PR_NUMBER);
     assert.equal(recentForPr[0]?.repoFullName, 'Sandesh282/reapd-db-test');
+    const recentReopen = recentForPr.find((d) => d.id === reopenDeployId);
+    assert.equal(recentReopen?.previewUrl, `https://pr-${TEST_PR_NUMBER}.preview.localhost/app`);
 
     const detail = await getDeploymentByIdWithEvents(db, reopenDeployId);
     assert.ok(detail, 'getDeploymentByIdWithEvents should find reopenDeployId');
     assert.equal(detail.id, reopenDeployId);
+    assert.equal(detail.previewUrl, `https://pr-${TEST_PR_NUMBER}.preview.localhost/app`);
     assert.equal(detail.status, 'EXPIRED');
     assert.equal(detail.testRun, null);
     assert.ok(detail.events.length >= 5, 'events timeline should include QUEUED->BUILDING->STARTING->TESTING->LIVE->EXPIRED');
@@ -335,6 +342,7 @@ test('transitionDeploymentStatus: stale generation, terminal early-exit, LIVE re
     assert.ok(detailWithTest?.testRun);
     assert.equal(detailWithTest.testRun.status, 'PASSED');
     assert.equal(detailWithTest.testRun.durationMs, 310);
+    assert.equal(detailWithTest.testRun.testedPath, '/app');
 
     // Also verify TIMED_OUT and SKIPPED enum values round-trip cleanly in PostgreSQL
     for (const status of ['TIMED_OUT', 'SKIPPED'] as const) {

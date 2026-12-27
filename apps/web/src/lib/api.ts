@@ -53,6 +53,7 @@ export interface TestRunSummaryItem {
   traceR2Key: string | null;
   screenshotR2Key: string | null;
   failureMessage: string | null;
+  testedPath?: string;
   createdAt: string;
 }
 
@@ -85,10 +86,15 @@ export function getApiBaseUrl(): string {
   return raw.replace(/\/+$/, '');
 }
 
-/** Extracts the display host (`pr-42.preview.localhost`) from a preview URL, falling back cleanly. */
+/** Extracts the display host (plus non-root path, e.g. `pr-42.preview.localhost/app`) from a preview URL. */
 export function formatPreviewHost(previewUrl: string, fallbackSubdomain?: string): string {
   try {
-    return new URL(previewUrl).host;
+    const parsed = new URL(previewUrl);
+    const suffix =
+      parsed.pathname && parsed.pathname !== '/'
+        ? `${parsed.pathname}${parsed.search}${parsed.hash}`
+        : `${parsed.search}${parsed.hash}`;
+    return `${parsed.host}${suffix}`;
   } catch {
     return previewUrl || fallbackSubdomain || '—';
   }

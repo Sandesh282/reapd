@@ -481,6 +481,7 @@ export interface TestRunSummaryItem {
   traceR2Key: string | null;
   screenshotR2Key: string | null;
   failureMessage: string | null;
+  testedPath?: string;
   createdAt: string;
 }
 
@@ -492,6 +493,7 @@ export interface UpsertTestRunInput {
   traceR2Key?: string | null;
   screenshotR2Key?: string | null;
   failureMessage?: string | null;
+  testedPath?: string;
 }
 
 export interface DeploymentDetailWithEvents extends DeploymentSummaryItem {
@@ -504,6 +506,27 @@ export interface DeploymentDetailWithEvents extends DeploymentSummaryItem {
 
 const DEFAULT_DEPLOYMENTS_LIMIT = 50;
 const MAX_DEPLOYMENTS_LIMIT = 100;
+
+const SMOKE_PATH_REASON_PREFIX = 'Smoke check path: ';
+const PREVIEW_PATH_REASON_PREFIX = 'Preview path: ';
+
+function parseRecordedPreviewPath(reason: string | null | undefined): string | null {
+  if (!reason) return null;
+  for (const prefix of [SMOKE_PATH_REASON_PREFIX, PREVIEW_PATH_REASON_PREFIX]) {
+    if (reason.startsWith(prefix)) {
+      const candidate = reason.slice(prefix.length).trim();
+      if (candidate.startsWith('/') && !candidate.startsWith('//') && !/\s/.test(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+function buildPreviewUrl(subdomain: string, recordedPath?: string | null): string {
+  const base = `https://${subdomain}.preview.localhost`;
+  return recordedPath && recordedPath !== '/' ? `${base}${recordedPath}` : base;
+}
 
 function toIsoString(val: Date | string): string {
   return val instanceof Date ? val.toISOString() : new Date(val).toISOString();
@@ -550,6 +573,7 @@ export async function listRecentDeployments(
     status: DeploymentStatus;
     build_duration_ms: number | null;
     failure_reason: string | null;
+    preview_path_reason: string | null;
     expires_at: Date | string;
     updated_at: Date | string;
     created_at: Date | string;
@@ -568,6 +592,15 @@ export async function listRecentDeployments(
       d.status,
       d.build_duration_ms,
       d.failure_reason,
+      (
+        SELECT de.reason
+        FROM deployment_events de
+        WHERE de.deployment_id = d.id
+          AND de.to_status IN ('TESTING', 'STARTING')
+          AND (de.reason LIKE 'Smoke check path: /%' OR de.reason LIKE 'Preview path: /%')
+        ORDER BY (de.to_status = 'TESTING') DESC, de.created_at DESC
+        LIMIT 1
+      )             AS preview_path_reason,
       d.expires_at,
       d.updated_at,
       d.created_at
@@ -593,7 +626,7 @@ export async function listRecentDeployments(
     commitSha: row.commit_sha.trim(),
     generation: row.generation,
     subdomain: row.subdomain,
-    previewUrl: `https://${row.subdomain}.preview.localhost`,
+    previewUrl: buildPreviewUrl(row.subdomain, parseRecordedPreviewPath(row.preview_path_reason)),
     status: row.status,
     buildDurationMs: row.build_duration_ms,
     failureReason: row.failure_reason,
@@ -710,6 +743,17 @@ export async function getDeploymentByIdWithEvents(
   `);
 
   const tr = testRunRows[0];
+  let recordedPreviewPath: string | null = null;
+  let smokeTestedPath: string | null = null;
+  for (const ev of eventRows) {
+    const parsedPath = parseRecordedPreviewPath(ev.reason);
+    if (parsedPath) {
+      recordedPreviewPath = parsedPath;
+      if (ev.to_status === 'TESTING') {
+        smokeTestedPath = parsedPath;
+      }
+    }
+  }
 
   return {
     id: row.id,
@@ -723,7 +767,7 @@ export async function getDeploymentByIdWithEvents(
     commitSha: row.commit_sha.trim(),
     generation: row.generation,
     subdomain: row.subdomain,
-    previewUrl: `https://${row.subdomain}.preview.localhost`,
+    previewUrl: buildPreviewUrl(row.subdomain, smokeTestedPath ?? recordedPreviewPath),
     status: row.status,
     containerId: row.container_id,
     imageTag: row.image_tag,
@@ -751,6 +795,7 @@ export async function getDeploymentByIdWithEvents(
           traceR2Key: tr.trace_r2_key,
           screenshotR2Key: tr.screenshot_r2_key,
           failureMessage: tr.failure_message,
+          testedPath: smokeTestedPath ?? '/',
           createdAt: toIsoString(tr.created_at),
         }
       : null,
@@ -830,6 +875,7 @@ export async function upsertTestRun(
     traceR2Key: row.trace_r2_key,
     screenshotR2Key: row.screenshot_r2_key,
     failureMessage: row.failure_message,
+    ...(input.testedPath !== undefined ? { testedPath: input.testedPath } : {}),
     createdAt: toIsoString(row.created_at),
   };
 }

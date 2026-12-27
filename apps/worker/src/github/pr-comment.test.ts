@@ -41,6 +41,31 @@ describe('formatPrCommentMarkdown', () => {
     );
   });
 
+  it('includes custom smoke.path scope in preview link and smoke summary when testedPath !== "/"', () => {
+    const md = formatPrCommentMarkdown({
+      deploymentId: '33333333-4444-5555-6666-777777777777',
+      prNumber: 42,
+      commitSha: '984059a92f313ed45552ef4a923ba95cf9a8abc7',
+      generation: 3,
+      status: 'LIVE',
+      previewUrl: 'https://pr-42.preview.localhost/app',
+      buildDurationMs: 1200,
+      smoke: {
+        status: 'PASSED',
+        durationMs: 280,
+        consoleErrorCount: 0,
+        failureMessage: null,
+        testedPath: '/app',
+      },
+    });
+
+    assert.match(
+      md,
+      /\| \*\*Preview URL\*\* \| \[https:\/\/pr-42\.preview\.localhost\/app\]\(https:\/\/pr-42\.preview\.localhost\/app\) \|/,
+    );
+    assert.match(md, /\| \*\*Playwright Smoke\*\* \| ✅ `PASSED` on `\/app` \(280ms, 0 errors\) \|/);
+  });
+
   it('redacts secrets, neutralizes @mentions, and wraps failureReason in a safe dynamic fence', () => {
     const fakeToken = `ghs_${'A'.repeat(36)}`;
     const md = formatPrCommentMarkdown({

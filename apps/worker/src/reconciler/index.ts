@@ -31,6 +31,7 @@ import {
   listManagedImages,
   removeImage,
 } from '@reapd/docker-client';
+import { parseReapdStuckThresholdMinutes } from '@reapd/types';
 import {
   deploymentsTotal,
   reconcilerErrorsTotal,
@@ -42,7 +43,6 @@ import {
 } from '../metrics.js';
 
 const DEFAULT_RECONCILE_INTERVAL_MS = 60_000;
-const DEFAULT_STUCK_BUILD_MINUTES = 20;
 const DEFAULT_TMP_DIR_MAX_AGE_MS = 30 * 60 * 1000; // 30 minutes
 const SWEEP_TIMEOUT_MS = 30_000;
 
@@ -73,14 +73,8 @@ export async function runReconcileSweep(
   const dbClient = opts?.dbClient ?? db;
   const dockerClient = opts?.dockerClient ?? createDockerClient();
 
-  const envStuckMin = Number(
-    process.env['REAPD_STUCK_THRESHOLD_MINUTES'] ?? process.env['REAPD_STUCK_BUILD_MINUTES']
-  );
   const stuckBuildMinutes =
-    opts?.stuckBuildMinutes ??
-    (Number.isFinite(envStuckMin) && envStuckMin > 0
-      ? envStuckMin
-      : DEFAULT_STUCK_BUILD_MINUTES);
+    opts?.stuckBuildMinutes ?? parseReapdStuckThresholdMinutes(process.env);
 
   const envTmpAge = Number(process.env['REAPD_TMP_DIR_MAX_AGE_MS']);
   const tmpDirMaxAgeMs =
