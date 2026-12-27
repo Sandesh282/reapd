@@ -267,3 +267,35 @@ test('pollUntilHealthy rejects readiness answered by a replacement container whe
   );
 });
 
+test('pollUntilHealthy releases a hung verifyTarget on deadline and on cancellation', async () => {
+  const server = createServer((_req, res) => res.end('ok'));
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  const url = `http://127.0.0.1:${port}/health`;
+  const hung = (): Promise<boolean> => new Promise<boolean>(() => {});
+  try {
+    // Hang on the first check, then on the check after a healthy response
+    for (const hangOnCall of [1, 2]) {
+      let calls = 0;
+      const verifyTarget = (): Promise<boolean> =>
+        ++calls === hangOnCall ? hung() : Promise.resolve(true);
+      await assert.rejects(
+        () => pollUntilHealthy(url, new AbortController().signal, { maxWaitMs: 300, verifyTarget }),
+        /timed out after 300ms/,
+      );
+    }
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 50);
+    const startedAt = Date.now();
+    await assert.rejects(
+      () => pollUntilHealthy(url, ac.signal, { maxWaitMs: 10_000, verifyTarget: hung }),
+      /superseded/,
+    );
+    assert.ok(Date.now() - startedAt < 1_000);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+

@@ -213,6 +213,40 @@ export async function isContainerRunning(
 }
 
 /**
+ * Waits for `pending` for at most `ms`, releasing the wait if `signal` aborts. The underlying
+ * request is not cancelled; its eventual result or rejection is ignored.
+ */
+function settleWithin<T>(pending: Promise<T>, ms: number, signal: AbortSignal): Promise<T | 'timeout'> {
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      cleanup();
+      reject(new AbortError('Health-check aborted: deployment superseded'));
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve('timeout');
+    }, Math.max(0, ms));
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+    };
+    // Attach handlers first so a late rejection is never unhandled
+    pending.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (err: unknown) => {
+        cleanup();
+        reject(err);
+      }
+    );
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
  * Polls a container's HTTP health endpoint with exponential backoff.
  * Used in the STARTING phase before transitioning to TESTING.
  *
@@ -242,10 +276,17 @@ export async function pollUntilHealthy(
   while (Date.now() < deadline) {
     if (signal.aborted) throw new AbortError('Health-check aborted: deployment superseded');
 
-    if (opts?.verifyTarget && !(await opts.verifyTarget())) {
-      throw new Error(
-        `Health-check failed for ${internalUrl}: preview container stopped or was replaced`
-      );
+    if (opts?.verifyTarget) {
+      const alive = await settleWithin(opts.verifyTarget(), deadline - Date.now(), signal);
+      if (alive === 'timeout') {
+        lastError = 'target verification timed out';
+        break;
+      }
+      if (!alive) {
+        throw new Error(
+          `Health-check failed for ${internalUrl}: preview container stopped or was replaced`
+        );
+      }
     }
     if (signal.aborted) throw new AbortError('Health-check aborted: deployment superseded');
 
@@ -261,11 +302,19 @@ export async function pollUntilHealthy(
       // Note: Traefik returns 404 while its Docker provider is still discovering
       // the newly started container (or 502 while the container port is booting).
       if (status >= 200 && status < 500 && status !== 404) {
-        if (opts?.verifyTarget && !(await opts.verifyTarget())) {
-          throw new Error(
-            `Health-check failed for ${internalUrl}: preview container stopped or was replaced`
-          );
+        if (opts?.verifyTarget) {
+          const alive = await settleWithin(opts.verifyTarget(), deadline - Date.now(), signal);
+          if (alive === 'timeout') {
+            lastError = 'target verification timed out';
+            break;
+          }
+          if (!alive) {
+            throw new Error(
+              `Health-check failed for ${internalUrl}: preview container stopped or was replaced`
+            );
+          }
         }
+        if (signal.aborted) throw new AbortError('Health-check aborted: deployment superseded');
         if (Date.now() <= deadline) return;
         lastError = `HTTP ${status} (exceeded deadline)`;
         break;
