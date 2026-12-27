@@ -718,20 +718,56 @@ RUN node -e 'console.log("OFFLINE_BUILD_OK")'
 EOF
   chmod 0644 "$TMP_BUILD_PROBE_DIR/Dockerfile" "$TMP_BUILD_PROBE_DIR/Dockerfile.offline"
 
-  # Run buildx create + both builds inside the SAME production worker container (uid=1000),
-  # matching the exact production topology: worker (uid=1000) -> buildkit_sock (/run/user/1000) -> reapd-buildkit (uid=1000) -> socket-proxy (--load)
+  # Read PINNED_BUILDKIT_SYNTAX directly from image-builder.ts so smoke and worker cannot drift
+  PINNED_BUILDKIT_SYNTAX="$(node -e '
+    const fs = require("node:fs");
+    const src = fs.readFileSync("apps/worker/src/builder/image-builder.ts", "utf8");
+    const m = src.match(/export\s+const\s+PINNED_BUILDKIT_SYNTAX\s*=\s*["\x27]([^"\x27]+)["\x27]/);
+    if (!m || !/^docker\/dockerfile:[^@]+@sha256:[0-9a-f]{64}$/.test(m[1])) {
+      console.error("Failed to extract digest-pinned PINNED_BUILDKIT_SYNTAX from image-builder.ts");
+      process.exit(1);
+    }
+    process.stdout.write(m[1]);
+  ')"
+  echo "   📌 Extracted PINNED_BUILDKIT_SYNTAX=$PINNED_BUILDKIT_SYNTAX"
+
+  # Run buildx create + gateway.v0 rejection proof + isolated/offline builds inside the SAME production
+  # worker container (uid=1000), matching the exact production topology:
+  #   worker (uid=1000) -> buildkit_sock (/run/user/1000) -> reapd-buildkit (uid=1000) -> socket-proxy (--load)
   docker run --rm \
     --network reapd-control-internal \
     -e DOCKER_HOST=tcp://reapd-socket-proxy:2375 \
+    -e PINNED_BUILDKIT_SYNTAX="$PINNED_BUILDKIT_SYNTAX" \
     -v "$BUILDKIT_SOCK_VOL:/run/user/1000" \
     -v "$TMP_BUILD_PROBE_DIR:/probe:ro" \
     --entrypoint sh \
     "$WORKER_PROD_IMAGE" \
     -eu -c "
       docker buildx create --driver remote --name reapd-isolated-buildkit unix:///run/user/1000/buildkit/buildkitd.sock >/dev/null
+      # Daemon defense-in-depth: WITHOUT BUILDKIT_SYNTAX, bogus '# syntax=' must be rejected by gateway.v0 allowlist
+      set +e
+      DENIED_SYNTAX_OUT=\$(docker buildx build \
+        --builder reapd-isolated-buildkit \
+        --progress=plain \
+        --no-cache \
+        --output type=cacheonly \
+        /probe 2>&1)
+      DENIED_SYNTAX_RC=\$?
+      set -e
+      if [ \"\$DENIED_SYNTAX_RC\" -eq 0 ]; then
+        echo '❌ FAIL: expected bogus # syntax= Dockerfile without BUILDKIT_SYNTAX to be rejected by gateway.v0 allowlist' >&2
+        exit 1
+      fi
+      if ! printf '%s' \"\$DENIED_SYNTAX_OUT\" | grep -Fq 'not an allowed gateway source'; then
+        echo \"❌ FAIL: expected 'not an allowed gateway source' error (rc=\$DENIED_SYNTAX_RC):\" >&2
+        printf '%s\n' \"\$DENIED_SYNTAX_OUT\" >&2
+        exit 1
+      fi
+      echo '   🔒 Confirmed daemon gateway.v0 allowlist rejected bogus # syntax= without BUILDKIT_SYNTAX'
+      # WITH pinned BUILDKIT_SYNTAX, the bogus '# syntax=' line is overridden and RUN --mount=type=cache + isolation build succeeds
       docker buildx build \
         --builder reapd-isolated-buildkit \
-        --build-arg BUILDKIT_SYNTAX=dockerfile.v0 \
+        --build-arg \"BUILDKIT_SYNTAX=\$PINNED_BUILDKIT_SYNTAX\" \
         --build-arg BUILDKIT_CACHE_MOUNT_NS=Sandesh282/reapd \
         --progress=plain \
         --no-cache \
@@ -740,7 +776,7 @@ EOF
         /probe
       docker buildx build \
         --builder reapd-isolated-buildkit \
-        --build-arg BUILDKIT_SYNTAX=dockerfile.v0 \
+        --build-arg \"BUILDKIT_SYNTAX=\$PINNED_BUILDKIT_SYNTAX\" \
         --progress=plain \
         --no-cache \
         --network none \
@@ -801,6 +837,7 @@ EOF
   docker run --rm \
     --network reapd-control-internal \
     -e DOCKER_HOST=tcp://reapd-socket-proxy:2375 \
+    -e PINNED_BUILDKIT_SYNTAX="$PINNED_BUILDKIT_SYNTAX" \
     -v "$BUILDKIT_SOCK_VOL:/run/user/1000" \
     -v "$TMP_BUILD_PROBE_DIR:/probe:ro" \
     --entrypoint sh \
@@ -809,7 +846,7 @@ EOF
       docker buildx create --driver remote --name reapd-isolated-buildkit unix:///run/user/1000/buildkit/buildkitd.sock >/dev/null
       docker buildx build \
         --builder reapd-isolated-buildkit \
-        --build-arg BUILDKIT_SYNTAX=dockerfile.v0 \
+        --build-arg \"BUILDKIT_SYNTAX=\$PINNED_BUILDKIT_SYNTAX\" \
         --progress=plain \
         --no-cache \
         --network none \
@@ -818,7 +855,7 @@ EOF
         --tag '$BUILD_PROBE_IMAGE' \
         /probe
     "
-  echo "✅ Verified BuildKit build-time RUN isolation (Compose prod buildkit + GC policy + BUILDKIT_SYNTAX=dockerfile.v0 + restart persistence + AppArmor userns proof + all DROP counters + public registry HTTPS + --network=none)"
+  echo "✅ Verified BuildKit build-time RUN isolation (Compose prod buildkit + GC policy + pinned BUILDKIT_SYNTAX & gateway.v0 allowlist + restart persistence + AppArmor userns proof + all DROP counters + public registry HTTPS + --network=none)"
 fi
 
 echo "✅ PASS: Phase 7a verification gate complete (prod Dockerfiles + compose + gVisor runsc + DOCKER-USER network isolation)"

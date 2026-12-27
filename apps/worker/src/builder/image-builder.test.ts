@@ -78,7 +78,7 @@ void test('parseBuildkitHost requires unix:// in production and rejects tcp:// i
   }
 });
 
-void test('buildDockerArgs forces BUILDKIT_SYNTAX=dockerfile.v0 on remote builder and accepts 140-char repo cache namespaces', () => {
+void test('buildDockerArgs forces digest-pinned BUILDKIT_SYNTAX on remote builder and accepts 140-char repo cache namespaces', () => {
   const devArgs = buildDockerArgs({
     buildNetwork: 'default',
     dockerfilePath: '/tmp/repo/docker/Dockerfile.web',
@@ -143,7 +143,11 @@ void test('buildDockerArgs forces BUILDKIT_SYNTAX=dockerfile.v0 on remote builde
     'reapd.subdomain=pr-2',
     '/tmp/repo/services/web',
   ]);
-  assert.equal(PINNED_BUILDKIT_SYNTAX, 'dockerfile.v0');
+  assert.equal(
+    PINNED_BUILDKIT_SYNTAX,
+    'docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183',
+  );
+  assert.match(PINNED_BUILDKIT_SYNTAX, /^docker\/dockerfile:[^@]+@sha256:[0-9a-f]{64}$/);
   assert.ok(!prodOfflineArgs.includes('--allow'));
 
   for (const badNs of ['bad ns;rm -rf /', 'a'.repeat(257)]) {
@@ -246,7 +250,7 @@ void test('buildDockerImage passes resolved --file, BUILDKIT_SYNTAX, and enforce
     assert.equal(buildArgs[buildArgs.length - 1], resolvedContextDir);
     assert.ok(buildArgs.includes('--network'));
     assert.equal(buildArgs[buildArgs.indexOf('--network') + 1], 'none');
-    assert.ok(buildArgs.includes('BUILDKIT_SYNTAX=dockerfile.v0'));
+    assert.ok(buildArgs.includes(`BUILDKIT_SYNTAX=${PINNED_BUILDKIT_SYNTAX}`));
     assert.ok(buildArgs.includes('BUILDKIT_CACHE_MOUNT_NS=Sandesh282/reapd'));
   } finally {
     if (prevBuildkitHost === undefined) delete process.env['REAPD_BUILDKIT_HOST'];

@@ -15,7 +15,18 @@ export type BuildNetworkMode = 'default' | 'none';
 const VALID_BUILDKIT_UNIX_PATTERN = /^unix:\/\/\/[a-zA-Z0-9._/@-]+$/;
 const VALID_BUILDKIT_TCP_PATTERN = /^tcp:\/\/[a-zA-Z0-9._-]+:\d{1,5}$/;
 
-export const PINNED_BUILDKIT_SYNTAX = 'dockerfile.v0';
+/**
+ * Digest-pinned official Dockerfile frontend forced via `--build-arg BUILDKIT_SYNTAX` on the
+ * isolated remote builder so untrusted PR `# syntax=` lines cannot load arbitrary frontends or
+ * bypass `BUILDKIT_CACHE_MOUNT_NS`. Paired with `[frontend."gateway.v0"] allowedRepositories`
+ * in `infra/buildkit/buildkitd.toml`.
+ *
+ * Operational notes:
+ * - A cold `buildkit_cache` volume needs Docker Hub access on the first build to fetch this image.
+ * - Bump this tag and digest when adopting `docker/dockerfile` frontend security fixes.
+ */
+export const PINNED_BUILDKIT_SYNTAX =
+  'docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183';
 
 const ISOLATED_BUILDER_NAME = 'reapd-isolated-buildkit';
 const BUILDER_SETUP_TIMEOUT_MS = 30_000;
@@ -80,8 +91,9 @@ const VALID_CACHE_NAMESPACE_PATTERN = /^[a-zA-Z0-9._/-]{1,256}$/;
  * (isolated remote BuildKit daemon). Never emits `--allow` entitlements.
  *
  * On the isolated remote builder (`builderName` set), forces
- * `--build-arg BUILDKIT_SYNTAX=dockerfile.v0` so untrusted PR `# syntax=` frontends are
- * ignored and BuildKit's built-in Dockerfile frontend enforces `BUILDKIT_CACHE_MOUNT_NS`.
+ * `--build-arg BUILDKIT_SYNTAX=<PINNED_BUILDKIT_SYNTAX>` (digest-pinned official
+ * `docker/dockerfile` frontend) so untrusted PR `# syntax=` frontends are overridden and
+ * `BUILDKIT_CACHE_MOUNT_NS` is enforced.
  */
 export function buildDockerArgs(opts: {
   builderName?: string;
