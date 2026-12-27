@@ -42,10 +42,23 @@ export const RESERVED_ENV_VAR_KEYS: ReadonlySet<string> = new Set([
   '_JAVA_OPTIONS',
 ]);
 
-/** Returns true if `key` (case-insensitive) is reserved by the OS/runtime or `REAPD_*` platform metadata. */
+export const RESERVED_ENV_VAR_PREFIXES = [
+  'REAPD_',
+  'BUILDKIT_',
+  'BUILDX_',
+  'DOCKER_',
+] as const;
+
+/**
+ * Returns true if `key` (case-insensitive) is reserved by the OS/runtime or the
+ * `REAPD_*`, `BUILDKIT_*`, `BUILDX_*`, or `DOCKER_*` platform prefixes.
+ */
 export function isReservedEnvVarKey(key: string): boolean {
   const upper = key.trim().toUpperCase();
-  return upper.startsWith('REAPD_') || RESERVED_ENV_VAR_KEYS.has(upper);
+  return (
+    RESERVED_ENV_VAR_PREFIXES.some((prefix) => upper.startsWith(prefix)) ||
+    RESERVED_ENV_VAR_KEYS.has(upper)
+  );
 }
 
 export const RepoEnvVarKeySchema = z
@@ -58,9 +71,14 @@ export const RepoEnvVarKeySchema = z
   )
   .refine((key) => !isReservedEnvVarKey(key), {
     message:
-      'Key is reserved by the runtime/system (e.g. PATH, LD_PRELOAD, NODE_OPTIONS, DOCKER_HOST) or uses the reserved REAPD_* prefix',
+      'Key is reserved by the runtime/system (e.g. PATH, LD_PRELOAD, NODE_OPTIONS) or uses a reserved prefix (REAPD_*, BUILDKIT_*, BUILDX_*, DOCKER_*)',
   });
 
+/**
+ * All repository env vars share one encrypted table (no separate secret-vs-plain flag), so
+ * short config values like `PORT=8080` or `DEBUG=1` are accepted; values shorter than 8
+ * characters are intentionally not masked in build/runtime logs.
+ */
 export const RepoEnvVarValueSchema = z
   .string()
   .max(MAX_ENV_VAR_VALUE_LENGTH)

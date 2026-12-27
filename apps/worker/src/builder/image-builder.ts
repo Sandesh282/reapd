@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join, sep } from 'node:path';
 import { AbortError } from '@reapd/docker-client';
 import { isReservedEnvVarKey } from '@reapd/types';
+import { redactSecrets } from '../logs/log-sink.js';
 import { runProcess } from './run-process.js';
 
 const DEFAULT_BUILD_TIMEOUT_MS = 5 * 60 * 1000;
@@ -289,6 +290,8 @@ export interface BuildImageOptions {
    * and never appear in host `ps` process listings.
    */
   buildArgs?: Record<string, string>;
+  /** Optional dynamic secret values scrubbed from stderr lines before tail truncation. */
+  secretValues?: readonly string[];
   /** Cancellation signal */
   signal: AbortSignal;
   /** Callback invoked for every build log line */
@@ -501,6 +504,7 @@ export async function buildDockerImage(
     },
     signal: combined,
     onLog: opts.onLog,
+    redactLine: (line) => redactSecrets(line, opts.secretValues),
   });
 
   return {

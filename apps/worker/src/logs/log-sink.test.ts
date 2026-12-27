@@ -404,3 +404,38 @@ void test('normalizeDynamicSecrets and createLogSink.addSecrets scrub custom rep
 
   assert.equal(fake.xadds[0]?.text, 'Echoing [REDACTED] and [REDACTED]');
 });
+
+void test('normalizeDynamicSecrets masks >=8-char multiline lines and checks raw vs trimmed length separately', () => {
+  const multiline = [
+    '-----BEGIN PRIVATE KEY-----',
+    'line8chr',
+    'line11chars',
+    'short7c',
+    '  pad8ch  ',
+    '-----END PRIVATE KEY-----',
+  ].join('\n');
+
+  const normalized = normalizeDynamicSecrets([
+    multiline,
+    '  123456', // raw length 8, trimmed length 6 -> raw included, trimmed excluded
+    '        ', // all whitespace -> excluded
+  ]);
+
+  // 8-char and 11-char lines in multiline secrets must be masked
+  assert.ok(normalized.includes('line8chr'), '8-char multiline line must be masked');
+  assert.ok(normalized.includes('line11chars'), '11-char multiline line must be masked');
+  assert.ok(!normalized.includes('short7c'), '7-char multiline line must remain unmasked');
+  assert.ok(!normalized.includes('-----BEGIN PRIVATE KEY-----'), 'PEM headers must be skipped');
+
+  // Raw vs trimmed checked separately: raw "  123456" (len 8) is masked, trimmed "123456" (len 6) is NOT
+  assert.ok(normalized.includes('  123456'), '8-char raw value with non-whitespace must be masked');
+  assert.ok(!normalized.includes('123456'), '6-char trimmed value must NOT be masked');
+  assert.ok(normalized.includes('  pad8ch  '), '10-char raw multiline line must be masked');
+  assert.ok(!normalized.includes('pad8ch'), '6-char trimmed multiline line must NOT be masked');
+  assert.ok(!normalized.includes('        '), 'All-whitespace string must NEVER be masked');
+
+  assert.equal(
+    redactSecrets('a=line8chr b=line11chars c=123456 d="  123456"', normalized),
+    'a=[REDACTED] b=[REDACTED] c=123456 d="[REDACTED]"',
+  );
+});

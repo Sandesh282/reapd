@@ -85,6 +85,22 @@ export function parseGenerationFromTag(repoTag: string): number | null {
   return match?.[1] ? Number(match[1]) : null;
 }
 
+/**
+ * Builds a fresh, sanitized `Error` for rethrowing to BullMQ / worker event listeners
+ * without leaking the original error's unredacted message, stack frames, or `cause`.
+ */
+export function createSanitizedBuildError(
+  err: unknown,
+  secretValues: readonly string[] = [],
+): { reason: string; error: Error } {
+  const rawReason = err instanceof Error ? err.message : String(err);
+  const reason = redactSecrets(rawReason, secretValues).slice(0, 512);
+  const error = new Error(reason);
+  error.name = 'BuildJobError';
+  error.stack = `BuildJobError: ${reason}`;
+  return { reason, error };
+}
+
 function toBuildLogEndStatus(status: DeploymentStatus): BuildLogEndStatus {
   if (status === 'LIVE' || status === 'SUPERSEDED') return status;
   return 'FAILED';
@@ -98,6 +114,7 @@ async function bestEffortPostStickyPrComment(params: {
   buildDurationMs: number | null;
   smokeResult: SmokeTestRunSummary | null;
   failureReason?: string | null;
+  secretValues?: readonly string[];
   signal: AbortSignal;
 }): Promise<void> {
   const {
@@ -108,6 +125,7 @@ async function bestEffortPostStickyPrComment(params: {
     buildDurationMs,
     smokeResult,
     failureReason,
+    secretValues,
     signal,
   } = params;
   try {
@@ -143,7 +161,7 @@ async function bestEffortPostStickyPrComment(params: {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.warn(
-      `⚠️  Failed to upsert sticky PR comment for deployment ${deployment.id} (PR #${deployment.prNumber}): ${redactSecrets(msg)}`,
+      `⚠️  Failed to upsert sticky PR comment for deployment ${deployment.id} (PR #${deployment.prNumber}): ${redactSecrets(msg, secretValues)}`,
     );
   }
 }
@@ -315,6 +333,7 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
           buildTimeoutMs: repoConfig.buildTimeoutMs,
           cacheNamespace: `${owner}/${name}`,
           ...(Object.keys(buildArgs).length > 0 ? { buildArgs } : {}),
+          ...(secretValues.length > 0 ? { secretValues } : {}),
           imageTag,
           deploymentId,
           subdomain,
@@ -526,6 +545,7 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
       testedPath: repoConfig.smokePath,
       buildDurationMs,
       smokeResult,
+      ...(secretValues.length > 0 ? { secretValues } : {}),
       signal: ac.signal,
     });
   } catch (err) {
@@ -560,8 +580,7 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
       throw err;
     }
 
-    const rawReason = err instanceof Error ? err.message : String(err);
-    const reason = redactSecrets(rawReason, secretValues).slice(0, 512);
+    const { reason, error: sanitizedErr } = createSanitizedBuildError(err, secretValues);
     finalBuildStatus = 'FAILED';
     if (sink) {
       sink.write('system', 'stderr', `[reapd] Build failed: ${reason}`);
@@ -599,11 +618,12 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
         buildDurationMs,
         smokeResult,
         failureReason: reason,
+        ...(secretValues.length > 0 ? { secretValues } : {}),
         signal: ac.signal,
       });
     }
 
-    throw err;
+    throw sanitizedErr;
   } finally {
     if (sink) {
       await sink.end(finalBuildStatus);

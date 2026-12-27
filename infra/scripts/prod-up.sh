@@ -133,6 +133,6 @@ bash "$ROOT/infra/scripts/apply-network-isolation.sh" --apply
 bash "$ROOT/infra/scripts/apply-network-isolation.sh" --check
 
 echo "🚀 [prod-up] Starting control-plane and execution-plane services..."
-docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d "$@"
+docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d --build "$@"
 
 echo "✅ [prod-up] Production stack is up with verified host firewall isolation."

@@ -23,7 +23,24 @@ if [[ ! -f "$ENV_FILE" ]]; then
 fi
 chmod 600 "$ENV_FILE"
 
-get_key() { grep -E "^$1=" "$ENV_FILE" | head -1 | cut -d= -f2- || true; }
+get_key() {
+  local key="$1" raw
+  raw="$(
+    grep -E "^[[:space:]]*(export[[:space:]]+)?${key}=" "$ENV_FILE" \
+      | tail -1 \
+      | sed -E "s/^[[:space:]]*(export[[:space:]]+)?${key}=//" \
+      | tr -d '\r' \
+      || true
+  )"
+  if [[ "$raw" == \"*\" && ${#raw} -ge 2 ]]; then
+    raw="${raw#\"}"
+    raw="${raw%\"}"
+  elif [[ "$raw" == \'*\' && ${#raw} -ge 2 ]]; then
+    raw="${raw#\'}"
+    raw="${raw%\'}"
+  fi
+  printf '%s' "$raw"
+}
 has_real_value() {
   local v
   v="$(get_key "$1")"
@@ -34,7 +51,7 @@ has_real_value() {
 set_key() {
   local key="$1" value="$2" tmp
   tmp="$(mktemp)"
-  grep -vE "^${key}=" "$ENV_FILE" > "$tmp" || true
+  grep -vE "^[[:space:]]*(export[[:space:]]+)?${key}=" "$ENV_FILE" > "$tmp" || true
   printf '%s=%s\n' "$key" "$value" >> "$tmp"
   cat "$tmp" > "$ENV_FILE"
   rm -f "$tmp"

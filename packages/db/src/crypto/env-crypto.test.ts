@@ -18,8 +18,21 @@ void test('parseEnvEncryptionKey accepts 64-char hex and 32-byte base64 and reje
   assert.deepEqual(parseEnvEncryptionKey(`  ${raw.toString('base64')}  `), raw);
   assert.deepEqual(parseEnvEncryptionKey(raw.toString('base64url')), raw);
 
+  const prevEncKey = process.env['REAPD_ENV_ENCRYPTION_KEY'];
+  delete process.env['REAPD_ENV_ENCRYPTION_KEY'];
+  try {
+    assert.throws(
+      () => parseEnvEncryptionKey(undefined),
+      (err: unknown) => err instanceof EnvEncryptionConfigError,
+      'Expected undefined (with env unset) to fail key validation',
+    );
+  } finally {
+    if (prevEncKey !== undefined) {
+      process.env['REAPD_ENV_ENCRYPTION_KEY'] = prevEncKey;
+    }
+  }
+
   for (const invalid of [
-    undefined,
     '',
     'change-me',
     '0'.repeat(64),

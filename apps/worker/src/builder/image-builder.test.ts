@@ -462,3 +462,51 @@ void test('ensureRemoteBuilder uses tmpdir() cwd so deleting a cancelled job clo
     await rm(repoDir2, { recursive: true, force: true });
   }
 });
+
+void test('buildDockerImage rejects BUILDKIT_/BUILDX_/DOCKER_ buildArgs and passes valid keys via env without argv values', async () => {
+  const repoDir = await mkdtemp(join(tmpdir(), 'reapd-build-args-test-'));
+  const prevBuildkitHost = process.env['REAPD_BUILDKIT_HOST'];
+  const prevBuildNet = process.env['REAPD_BUILD_NETWORK'];
+  try {
+    await writeFile(join(repoDir, 'Dockerfile'), 'FROM scratch\n');
+    delete process.env['REAPD_BUILDKIT_HOST'];
+    delete process.env['REAPD_BUILD_NETWORK'];
+
+    for (const blockedKey of ['BUILDKIT_SYNTAX', 'BUILDKIT_CACHE_MOUNT_NS', 'BUILDX_CONFIG', 'DOCKER_TLS_VERIFY']) {
+      await assert.rejects(
+        () =>
+          buildDockerImage({
+            contextDir: repoDir,
+            buildArgs: { [blockedKey]: 'evil-override' },
+            imageTag: 'reapd-pr-301:g1-abcdef0',
+            deploymentId: 'dep-301',
+            signal: new AbortController().signal,
+            runProcessImpl: async () => {},
+          }),
+        /Invalid or reserved build argument key/,
+      );
+    }
+
+    const calls: RunProcessOptions[] = [];
+    await buildDockerImage({
+      contextDir: repoDir,
+      buildArgs: { NEXT_PUBLIC_API: 'https://preview.example.com' },
+      imageTag: 'reapd-pr-302:g1-abcdef0',
+      deploymentId: 'dep-302',
+      signal: new AbortController().signal,
+      runProcessImpl: async (call) => {
+        calls.push(call);
+      },
+    });
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0]?.args.includes('NEXT_PUBLIC_API'));
+    assert.ok(!calls[0]?.args.some((a) => a.includes('https://preview.example.com')));
+    assert.equal(calls[0]?.env?.['NEXT_PUBLIC_API'], 'https://preview.example.com');
+  } finally {
+    if (prevBuildkitHost === undefined) delete process.env['REAPD_BUILDKIT_HOST'];
+    else process.env['REAPD_BUILDKIT_HOST'] = prevBuildkitHost;
+    if (prevBuildNet === undefined) delete process.env['REAPD_BUILD_NETWORK'];
+    else process.env['REAPD_BUILD_NETWORK'] = prevBuildNet;
+    await rm(repoDir, { recursive: true, force: true });
+  }
+});

@@ -103,26 +103,35 @@ const TRUNCATED_SUFFIX = ' ... [truncated]';
 export const MIN_DYNAMIC_SECRET_LENGTH = 8;
 
 /**
- * Deduplicates, trims, extracts multiline PEM/config lines (>= 12 chars), filters values of
- * length >= `MIN_DYNAMIC_SECRET_LENGTH`, and sorts descending by length so longer supersets
- * are masked before shorter prefixes via literal `replaceAll` (zero RegExp metacharacter risk).
+ * Deduplicates, extracts multiline PEM/config lines (>= `MIN_DYNAMIC_SECRET_LENGTH`), checks
+ * raw and trimmed lengths separately against `MIN_DYNAMIC_SECRET_LENGTH` (8 chars, skipping
+ * all-whitespace strings), and sorts descending by length so longer supersets are masked before
+ * shorter prefixes via literal `replaceAll` (zero RegExp metacharacter risk).
+ *
+ * Note: Repository env vars are not distinguished as secret vs plain config, so values shorter
+ * than 8 characters are intentionally not masked to avoid corrupting normal build logs.
  */
 export function normalizeDynamicSecrets(secrets?: Iterable<string>): string[] {
   if (!secrets) return [];
   const candidates = new Set<string>();
-  for (const raw of secrets) {
-    if (typeof raw !== 'string') continue;
-    const trimmed = raw.trim();
+  const addCandidate = (value: string): void => {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) return;
+    if (value.length >= MIN_DYNAMIC_SECRET_LENGTH) {
+      candidates.add(value);
+    }
     if (trimmed.length >= MIN_DYNAMIC_SECRET_LENGTH) {
-      candidates.add(raw);
       candidates.add(trimmed);
     }
-    if (raw.includes('\n')) {
+  };
+  for (const raw of secrets) {
+    if (typeof raw !== 'string') continue;
+    addCandidate(raw);
+    if (raw.includes('\n') || raw.includes('\r')) {
       for (const line of raw.split(/\r?\n/)) {
         const cleanLine = line.trim();
-        if (cleanLine.length >= 12 && !cleanLine.startsWith('-----')) {
-          candidates.add(cleanLine);
-        }
+        if (cleanLine.length === 0 || cleanLine.startsWith('-----')) continue;
+        addCandidate(line);
       }
     }
   }

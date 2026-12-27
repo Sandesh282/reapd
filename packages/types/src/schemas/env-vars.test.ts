@@ -19,6 +19,13 @@ void test('RepoEnvVarKeySchema accepts valid POSIX names and blocks reserved/REA
     'NODE_OPTIONS',
     'NODE_EXTRA_CA_CERTS',
     'DOCKER_HOST',
+    'DOCKER_TLS_VERIFY',
+    'docker_custom',
+    'BUILDKIT_SYNTAX',
+    'BUILDKIT_CACHE_MOUNT_NS',
+    'buildkit_inline_cache',
+    'BUILDX_CONFIG',
+    'buildx_builder',
     'TMPDIR',
     'REAPD_PREVIEW',
     'REAPD_ISOLATION_MARKER',
@@ -37,6 +44,9 @@ void test('RepoEnvVarKeySchema accepts valid POSIX names and blocks reserved/REA
 
   assert.equal(isReservedEnvVarKey('LD_PRELOAD'), true);
   assert.equal(isReservedEnvVarKey('REAPD_PR_NUMBER'), true);
+  assert.equal(isReservedEnvVarKey('BUILDKIT_SYNTAX'), true);
+  assert.equal(isReservedEnvVarKey('BUILDX_CONFIG'), true);
+  assert.equal(isReservedEnvVarKey('DOCKER_CERT_PATH'), true);
   assert.equal(isReservedEnvVarKey('STRIPE_SECRET_KEY'), false);
 });
 
@@ -78,6 +88,15 @@ void test('UpsertRepoEnvVarsRequestSchema normalizes single and batch payloads a
     }).success,
     false,
   );
+
+  // Short non-secret config values (<8 chars) remain allowed (documented as unmasked in logs)
+  const shortCfg = UpsertRepoEnvVarsRequestSchema.parse({
+    variables: [
+      { key: 'PORT', value: '8080' },
+      { key: 'DEBUG', value: '1' },
+    ],
+  });
+  assert.equal(shortCfg.length, 2);
 
   // Unknown property (.strict()) -> rejected
   assert.equal(
