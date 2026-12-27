@@ -601,15 +601,32 @@ if [[ "$(uname -s)" == "Linux" ]]; then
   fi
   echo "   ✅ Confirmed Compose prod buildkit ($BUILDKIT_SMOKE_CTR, vol=$BUILDKIT_SOCK_VOL) is healthy under apparmor=reapd-buildkit with apparmor_restrict_unprivileged_userns=1"
 
-  # Verify BuildKit GC policy is parsed with explicit reservedSpace=2GB and maxUsedSpace=10GB
+  # Verify BuildKit GC policy is parsed from buildkitd.toml (`reservedSpace = "2GB"`, `maxUsedSpace = "10GB"`).
+  # BuildKit parses GB as binary GiB (1024^3) while `buildctl debug workers -v` displays SI decimal GB (1000^3),
+  # so 2 GiB renders as 2.147483648GB and 10 GiB renders as 10.73741824GB on the catch-all (`All: true`) rule.
   BK_WORKERS_VERBOSE="$(docker exec "$BUILDKIT_SMOKE_CTR" buildctl --addr unix:///run/user/1000/buildkit/buildkitd.sock debug workers -v)"
-  if ! grep -Eq 'Reserved space:[[:space:]]+2GB' <<<"$BK_WORKERS_VERBOSE" \
-    || ! grep -Eq 'Maximum used space:[[:space:]]+10GB' <<<"$BK_WORKERS_VERBOSE"; then
-    echo "❌ FAIL: expected buildctl debug workers -v to report Reserved space: 2GB and Maximum used space: 10GB"
+  BK_ALL_GC_RULE="$(awk '
+    /^GC Policy rule#/ {
+      if (in_rule && is_all) exit
+      in_rule = 1; is_all = 0; block = $0 "\n"; next
+    }
+    in_rule && /^[^[:space:]]/ {
+      if (is_all) exit
+      in_rule = 0; next
+    }
+    in_rule {
+      block = block $0 "\n"
+      if ($0 ~ /^[[:space:]]+All:[[:space:]]+true([[:space:]]|$)/) is_all = 1
+    }
+    END { if (is_all) printf "%s", block }
+  ' <<<"$BK_WORKERS_VERBOSE")"
+  if ! grep -Eq 'Reserved space:[[:space:]]+2\.147483648GB([[:space:]]|$)' <<<"$BK_ALL_GC_RULE" \
+    || ! grep -Eq 'Maximum used space:[[:space:]]+10\.73741824GB([[:space:]]|$)' <<<"$BK_ALL_GC_RULE"; then
+    echo "❌ FAIL: expected buildctl debug workers -v All: true GC rule to report Reserved space: 2.147483648GB and Maximum used space: 10.73741824GB"
     echo "$BK_WORKERS_VERBOSE"
     exit 1
   fi
-  echo "   🧹 Confirmed BuildKit GC policy (Reserved space: 2GB, Maximum used space: 10GB)"
+  echo "   🧹 Confirmed BuildKit GC policy on All: true rule (Reserved space: 2.147483648GB, Maximum used space: 10.73741824GB)"
 
   # Confirm unused 172.31.255.1 probe IP is not claimed by any Docker network or specific host route
   UNUSED_172_IP="172.31.255.1"

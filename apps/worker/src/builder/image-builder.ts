@@ -3,6 +3,7 @@
 // streaming stdout/stderr lines in real time and aborting immediately if superseded.
 
 import { access, realpath, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { isAbsolute, join, sep } from 'node:path';
 import { AbortError } from '@reapd/docker-client';
 import { runProcess } from './run-process.js';
@@ -191,7 +192,6 @@ function awaitBuilderSetup<T>(
 async function ensureRemoteBuilder(
   buildkitHost: string,
   dockerHost: string,
-  cwd: string,
   callerSignal: AbortSignal,
   buildTimeoutSignal: AbortSignal,
   runProcessFn: typeof runProcess = runProcess,
@@ -199,13 +199,14 @@ async function ensureRemoteBuilder(
   let initPromise = registeredBuilders.get(buildkitHost);
   if (!initPromise) {
     const setupSignal = AbortSignal.timeout(BUILDER_SETUP_TIMEOUT_MS);
+    const setupCwd = tmpdir();
     initPromise = (async () => {
       const env = { DOCKER_HOST: dockerHost };
       try {
         await runProcessFn({
           cmd: 'docker',
           args: ['buildx', 'inspect', ISOLATED_BUILDER_NAME],
-          cwd,
+          cwd: setupCwd,
           env,
           signal: setupSignal,
           onLog: undefined,
@@ -219,7 +220,7 @@ async function ensureRemoteBuilder(
         await runProcessFn({
           cmd: 'docker',
           args: ['buildx', 'create', '--driver', 'remote', '--name', ISOLATED_BUILDER_NAME, buildkitHost],
-          cwd,
+          cwd: setupCwd,
           env,
           signal: setupSignal,
           onLog: undefined,
@@ -432,7 +433,7 @@ export async function buildDockerImage(
 
   const runProcessFn = opts.runProcessImpl ?? runProcess;
   const builderName = buildkitHost
-    ? await ensureRemoteBuilder(buildkitHost, dockerHost, targetDir, opts.signal, buildTimeout, runProcessFn)
+    ? await ensureRemoteBuilder(buildkitHost, dockerHost, opts.signal, buildTimeout, runProcessFn)
     : undefined;
 
   // We shell out to the `docker` CLI rather than going through dockerode because

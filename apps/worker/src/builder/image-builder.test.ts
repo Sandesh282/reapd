@@ -1,6 +1,6 @@
 // apps/worker/src/builder/image-builder.test.ts
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -360,5 +360,101 @@ void test('ensureRemoteBuilder isolates caller abort and build timeout from conc
     if (prevBuildNet === undefined) delete process.env['REAPD_BUILD_NETWORK'];
     else process.env['REAPD_BUILD_NETWORK'] = prevBuildNet;
     await rm(repoDir, { recursive: true, force: true });
+  }
+});
+
+void test('ensureRemoteBuilder uses tmpdir() cwd so deleting a cancelled job clone dir does not break concurrent jobs', async () => {
+  const repoDir1 = await mkdtemp(join(tmpdir(), 'reapd-buildx-cwd-job1-'));
+  const repoDir2 = await mkdtemp(join(tmpdir(), 'reapd-buildx-cwd-job2-'));
+  const prevBuildkitHost = process.env['REAPD_BUILDKIT_HOST'];
+  const prevBuildNet = process.env['REAPD_BUILD_NETWORK'];
+  try {
+    await writeFile(join(repoDir1, 'Dockerfile'), 'FROM scratch\n');
+    await writeFile(join(repoDir2, 'Dockerfile'), 'FROM scratch\n');
+    const resolvedRepoDir2 = await realpath(repoDir2);
+
+    process.env['REAPD_BUILDKIT_HOST'] = 'unix:///run/buildkit/unit-test-shared-cwd.sock';
+    process.env['REAPD_BUILD_NETWORK'] = 'default';
+
+    let inspectStartedResolve!: () => void;
+    const inspectStarted = new Promise<void>((r) => {
+      inspectStartedResolve = r;
+    });
+    let releaseInspectNotFound!: () => void;
+
+    const observedCwds: Array<{ cmd: string; cwd: string }> = [];
+    const fakeRunProcess = async (call: RunProcessOptions): Promise<void> => {
+      // Simulate child_process.spawn failing with ENOENT when cwd no longer exists
+      await access(call.cwd);
+      const subcmd = `${call.args[0] ?? ''} ${call.args[1] ?? ''}`.trim();
+      observedCwds.push({ cmd: subcmd, cwd: call.cwd });
+
+      if (subcmd === 'buildx inspect') {
+        inspectStartedResolve();
+        await new Promise<void>((_resolve, reject) => {
+          const keepAlive = setTimeout(() => {}, 5_000);
+          releaseInspectNotFound = () => {
+            clearTimeout(keepAlive);
+            reject(new Error('no builder'));
+          };
+          call.signal.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(keepAlive);
+              reject(new AbortError('setup signal unexpectedly aborted'));
+            },
+            { once: true },
+          );
+        });
+        return;
+      }
+      if (subcmd === 'buildx create') {
+        return;
+      }
+    };
+
+    // Job 1 triggers shared `buildx inspect`
+    const ac1 = new AbortController();
+    const job1 = buildDockerImage({
+      contextDir: repoDir1,
+      imageTag: 'reapd-pr-201:g1-abcdef0',
+      deploymentId: 'dep-201',
+      signal: ac1.signal,
+      runProcessImpl: fakeRunProcess,
+    });
+
+    await inspectStarted;
+
+    // Job 2 attaches to the in-flight builder setup
+    const job2 = buildDockerImage({
+      contextDir: repoDir2,
+      imageTag: 'reapd-pr-202:g1-abcdef0',
+      deploymentId: 'dep-202',
+      signal: new AbortController().signal,
+      runProcessImpl: fakeRunProcess,
+    });
+
+    // Job 1 is cancelled during `inspect` and cleans up its clone directory before `create` runs
+    ac1.abort();
+    await assert.rejects(() => job1, (err: unknown) => err instanceof AbortError);
+    await rm(repoDir1, { recursive: true, force: true });
+
+    // `inspect` now finishes with "not found", triggering `buildx create`
+    releaseInspectNotFound();
+
+    const res2 = await job2;
+    assert.equal(res2.imageTag, 'reapd-pr-202:g1-abcdef0');
+    assert.deepEqual(observedCwds, [
+      { cmd: 'buildx inspect', cwd: tmpdir() },
+      { cmd: 'buildx create', cwd: tmpdir() },
+      { cmd: 'buildx build', cwd: resolvedRepoDir2 },
+    ]);
+  } finally {
+    if (prevBuildkitHost === undefined) delete process.env['REAPD_BUILDKIT_HOST'];
+    else process.env['REAPD_BUILDKIT_HOST'] = prevBuildkitHost;
+    if (prevBuildNet === undefined) delete process.env['REAPD_BUILD_NETWORK'];
+    else process.env['REAPD_BUILD_NETWORK'] = prevBuildNet;
+    await rm(repoDir1, { recursive: true, force: true });
+    await rm(repoDir2, { recursive: true, force: true });
   }
 });
