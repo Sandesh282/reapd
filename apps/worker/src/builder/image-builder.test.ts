@@ -164,15 +164,21 @@ void test('buildDockerImage passes resolved --file and enforces buildTimeoutMs o
       if (call.args[0] === 'buildx' && call.args[1] === 'create') {
         return;
       }
-      // On buildx build, wait until the combined timeout signal aborts
+      // On buildx build, hold a ref'd timer representing the running child process handle
+      // (in Node 22, AbortSignal.timeout() is unref'd, so without an active handle the
+      // isolated test subprocess would exit before buildTimeoutMs fires).
       await new Promise<void>((_resolve, reject) => {
         if (call.signal.aborted) {
           reject(new Error(`timed out: ${String(call.signal.reason)}`));
           return;
         }
+        const keepAlive = setTimeout(() => {}, 5_000);
         call.signal.addEventListener(
           'abort',
-          () => reject(new Error(`timed out: ${String(call.signal.reason)}`)),
+          () => {
+            clearTimeout(keepAlive);
+            reject(new Error(`timed out: ${String(call.signal.reason)}`));
+          },
           { once: true },
         );
       });

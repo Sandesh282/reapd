@@ -139,7 +139,9 @@ services:
       - /etc/buildkit/buildkitd.toml
     volumes:
       - ./buildkit/buildkitd.toml:/etc/buildkit/buildkitd.toml:ro
-      - buildkit_sock:/run/user/1000/buildkit
+      # Mount at `/run/user/1000` (which already exists as `1000:1000` in `moby/buildkit:v0.35.2-rootless`,
+      # unlike `/run/user/1000/buildkit`), so fresh named volumes inherit uid=1000 ownership automatically.
+      - buildkit_sock:/run/user/1000
       - buildkit_cache:/home/user/.local/share/buildkit
     networks:
       - build-net
@@ -205,7 +207,7 @@ services:
       NODE_EXTRA_CA_CERTS: /etc/reapd/rootCA.pem
       REAPD_SMOKE_REQUIRED: ${REAPD_SMOKE_REQUIRED:-0}
       REAPD_ISOLATION_MARKER: /run/reapd/isolation-ok
-      REAPD_BUILDKIT_HOST: unix:///run/buildkit/buildkitd.sock
+      REAPD_BUILDKIT_HOST: unix:///run/user/1000/buildkit/buildkitd.sock
       REAPD_BUILD_NETWORK: ${REAPD_BUILD_NETWORK:-default}
       REAPD_MAX_MEMORY_MB: ${REAPD_MAX_MEMORY_MB:-2048}
       REAPD_MAX_CPUS: ${REAPD_MAX_CPUS:-2}
@@ -217,7 +219,7 @@ services:
       REAPD_DASHBOARD_PUBLIC_URL: ${REAPD_DASHBOARD_PUBLIC_URL:-http://localhost:3000}
     volumes:
       - build_tmp:/var/lib/reapd-build
-      - buildkit_sock:/run/buildkit
+      - buildkit_sock:/run/user/1000
       - /run/reapd:/run/reapd:ro
       - ${GITHUB_PRIVATE_KEY_PATH:-/dev/null}:/run/secrets/github-app.pem:ro
       - type: bind

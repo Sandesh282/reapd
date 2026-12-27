@@ -39,8 +39,8 @@ API_PROD_IMAGE="reapd-api:phase7-smoke"
 WORKER_PROD_IMAGE="reapd-worker:phase7-smoke"
 TMP_APP_DIR=""
 TMP_BUILD_PROBE_DIR=""
-BUILDKIT_SMOKE_CTR="reapd-buildkit-smoke"
-BUILDKIT_SMOKE_VOL="reapd-phase7-bk-sock"
+BUILDKIT_SMOKE_CTR="reapd-buildkit"
+BK_COMPOSE_PROJECT="reapd-phase7-bk"
 BUILD_SMOKE_NET="reapd-build-net"
 BUILD_NET_CREATED="0"
 BUILD_PROBE_IMAGE="reapd-phase7-build-probe:smoke"
@@ -55,8 +55,8 @@ cleanup() {
   if [[ -n "$HOST_PROBE_PORT_FILE" && -f "$HOST_PROBE_PORT_FILE" ]]; then
     rm -f "$HOST_PROBE_PORT_FILE"
   fi
-  docker rm -f -v "$BUILDKIT_SMOKE_CTR" "${BUILDKIT_SMOKE_CTR}-denied" >/dev/null 2>&1 || true
-  docker volume rm -f "$BUILDKIT_SMOKE_VOL" >/dev/null 2>&1 || true
+  docker rm -f -v "${BUILDKIT_SMOKE_CTR}-denied" >/dev/null 2>&1 || true
+  docker compose --env-file .env.example -p "$BK_COMPOSE_PROJECT" -f "$ROOT/infra/docker-compose.prod.yml" down -v --remove-orphans >/dev/null 2>&1 || true
   bash "$ROOT/infra/scripts/apply-network-isolation.sh" --remove >/dev/null 2>&1 || true
   if [[ "$BUILD_NET_CREATED" == "1" ]]; then
     docker network rm "$BUILD_SMOKE_NET" >/dev/null 2>&1 || true
@@ -123,8 +123,8 @@ assert.ok(
 );
 assert.equal(
   cfg.services?.worker?.environment?.REAPD_BUILDKIT_HOST,
-  'unix:///run/buildkit/buildkitd.sock',
-  'Expected worker to target isolated buildkit over unix:///run/buildkit/buildkitd.sock'
+  'unix:///run/user/1000/buildkit/buildkitd.sock',
+  'Expected worker to target isolated buildkit over unix:///run/user/1000/buildkit/buildkitd.sock'
 );
 
 // Verify Postgres mounts 0001_initial_schema.sql into /docker-entrypoint-initdb.d and Redis persists AOF to redis_data
@@ -428,12 +428,24 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     exit 1
   fi
 
-  # Ensure isolated build network exists before applying firewall rules (mandatory in apply-network-isolation.sh)
+  # Ensure isolated build network exists before applying firewall rules (mandatory in apply-network-isolation.sh).
+  # Tag with Compose project/network labels so `docker compose -p "$BK_COMPOSE_PROJECT" -f infra/docker-compose.prod.yml up -d --wait --no-deps buildkit`
+  # adopts it cleanly without a label conflict.
   if ! docker network inspect "$BUILD_SMOKE_NET" >/dev/null 2>&1; then
-    docker network create --driver bridge -o com.docker.network.bridge.name=br-reapd-build --subnet 172.31.0.0/24 --gateway 172.31.0.1 "$BUILD_SMOKE_NET" >/dev/null
+    docker network create \
+      --driver bridge \
+      -o com.docker.network.bridge.name=br-reapd-build \
+      --subnet 172.31.0.0/24 \
+      --gateway 172.31.0.1 \
+      --label "com.docker.compose.project=$BK_COMPOSE_PROJECT" \
+      --label "com.docker.compose.network=build-net" \
+      "$BUILD_SMOKE_NET" >/dev/null
     BUILD_NET_CREATED="1"
   fi
   BUILD_GW_IP="$(docker network inspect "$BUILD_SMOKE_NET" --format '{{(index .IPAM.Config 0).Gateway}}')"
+  if [[ -z "$BUILD_GW_IP" ]]; then
+    BUILD_GW_IP="$(ip -4 -o addr show dev br-reapd-build 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}')"
+  fi
   if [[ -z "$BUILD_GW_IP" ]]; then
     echo "❌ FAIL: could not determine gateway IP for $BUILD_SMOKE_NET"
     exit 1
@@ -566,8 +578,8 @@ if [[ "$(uname -s)" == "Linux" ]]; then
   echo "   🔒 Confirmed rootless BuildKit is blocked with userns/permission error without reapd-buildkit profile (apparmor_restrict_unprivileged_userns=1)"
 
   # Proof 2: Load the named `reapd-buildkit` AppArmor profile (keeping userns restriction = 1)
-  # and prove rootless BuildKit starts cleanly under `--security-opt apparmor=reapd-buildkit`,
-  # sharing a Docker named volume (`uid=1000`) with the production worker image (`uid=1000`).
+  # and boot `buildkit` directly from `infra/docker-compose.prod.yml` so the real digest-pinned
+  # image, security_opt, buildkit_sock volume, resource limits, and healthcheck are verified.
   bash "$ROOT/infra/scripts/load-buildkit-apparmor.sh" --apply
   bash "$ROOT/infra/scripts/load-buildkit-apparmor.sh" --check
   if [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" != "1" ]]; then
@@ -575,36 +587,14 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     exit 1
   fi
 
-  docker volume rm -f "$BUILDKIT_SMOKE_VOL" >/dev/null 2>&1 || true
-  docker volume create "$BUILDKIT_SMOKE_VOL" >/dev/null
-  docker run -d \
-    --name "$BUILDKIT_SMOKE_CTR" \
-    --network "$BUILD_SMOKE_NET" \
-    --security-opt seccomp=unconfined \
-    --security-opt systempaths=unconfined \
-    --security-opt apparmor=reapd-buildkit \
-    --memory 1024m \
-    --memory-swap 1024m \
-    --pids-limit 256 \
-    -v "$ROOT/infra/buildkit/buildkitd.toml:/etc/buildkit/buildkitd.toml:ro" \
-    -v "$BUILDKIT_SMOKE_VOL:/run/user/1000/buildkit" \
-    "$BUILDKIT_IMAGE" \
-    --config /etc/buildkit/buildkitd.toml >/dev/null
-
-  BK_READY="0"
-  for _ in {1..30}; do
-    if docker exec "$BUILDKIT_SMOKE_CTR" buildctl --addr unix:///run/user/1000/buildkit/buildkitd.sock debug workers >/dev/null 2>&1; then
-      BK_READY="1"
-      break
-    fi
-    sleep 0.5
-  done
-  if [[ "$BK_READY" != "1" ]]; then
-    echo "❌ FAIL: isolated buildkitd did not become healthy under apparmor=reapd-buildkit"
-    docker logs "$BUILDKIT_SMOKE_CTR" || true
+  docker compose --env-file .env.example -p "$BK_COMPOSE_PROJECT" -f "$ROOT/infra/docker-compose.prod.yml" up -d --wait --no-deps buildkit
+  BUILDKIT_SOCK_VOL="$(docker inspect "$BUILDKIT_SMOKE_CTR" --format '{{range .Mounts}}{{if eq .Destination "/run/user/1000"}}{{.Name}}{{end}}{{end}}')"
+  if [[ -z "$BUILDKIT_SOCK_VOL" ]]; then
+    echo "❌ FAIL: expected $BUILDKIT_SMOKE_CTR to mount a named socket volume at /run/user/1000"
+    docker inspect "$BUILDKIT_SMOKE_CTR" --format '{{json .Mounts}}' || true
     exit 1
   fi
-  echo "   ✅ Confirmed rootless BuildKit started cleanly under apparmor=reapd-buildkit with apparmor_restrict_unprivileged_userns=1"
+  echo "   ✅ Confirmed Compose prod buildkit ($BUILDKIT_SMOKE_CTR, vol=$BUILDKIT_SOCK_VOL) is healthy under apparmor=reapd-buildkit with apparmor_restrict_unprivileged_userns=1"
 
   # Confirm unused 172.31.255.1 probe IP is not claimed by any Docker network or specific host route
   UNUSED_172_IP="172.31.255.1"
@@ -694,16 +684,16 @@ EOF
   chmod 0644 "$TMP_BUILD_PROBE_DIR/Dockerfile" "$TMP_BUILD_PROBE_DIR/Dockerfile.offline"
 
   # Run buildx create + both builds inside the SAME production worker container (uid=1000),
-  # matching the exact production topology: worker (uid=1000) -> buildkit_sock -> reapd-buildkit (uid=1000) -> socket-proxy (--load)
+  # matching the exact production topology: worker (uid=1000) -> buildkit_sock (/run/user/1000) -> reapd-buildkit (uid=1000) -> socket-proxy (--load)
   docker run --rm \
     --network reapd-control-internal \
     -e DOCKER_HOST=tcp://reapd-socket-proxy:2375 \
-    -v "$BUILDKIT_SMOKE_VOL:/run/buildkit" \
+    -v "$BUILDKIT_SOCK_VOL:/run/user/1000" \
     -v "$TMP_BUILD_PROBE_DIR:/probe:ro" \
     --entrypoint sh \
     "$WORKER_PROD_IMAGE" \
     -eu -c "
-      docker buildx create --driver remote --name reapd-isolated-buildkit unix:///run/buildkit/buildkitd.sock >/dev/null
+      docker buildx create --driver remote --name reapd-isolated-buildkit unix:///run/user/1000/buildkit/buildkitd.sock >/dev/null
       docker buildx build \
         --builder reapd-isolated-buildkit \
         --build-arg BUILDKIT_CACHE_MOUNT_NS=Sandesh282/reapd \
@@ -753,7 +743,44 @@ EOF
   assert_counter_inc "REAPD-EDGE-IN (host gateway)" "$PKTS_IN_BEFORE" "$PKTS_IN_AFTER"
 
   echo "   🛡️  DROP counters increased on br-reapd-build: 10/8 ($PKTS_10_BEFORE->$PKTS_10_AFTER), 172.16/12 ($PKTS_172_BEFORE->$PKTS_172_AFTER), 192.168/16 ($PKTS_192_BEFORE->$PKTS_192_AFTER), 100.64/10 ($PKTS_100_BEFORE->$PKTS_100_AFTER), 169.254/16 ($PKTS_169_BEFORE->$PKTS_169_AFTER), INPUT ($PKTS_IN_BEFORE->$PKTS_IN_AFTER)"
-  echo "✅ Verified BuildKit build-time RUN isolation (worker uid=1000 -> buildkit_sock -> AppArmor userns proof + all DROP counters + public registry HTTPS + --network=none)"
+
+  # Restart persistence check: `/run/user/1000` is persisted in `$BUILDKIT_SOCK_VOL`; prove
+  # restarting `reapd-buildkit` succeeds cleanly despite leftover runtime files and serves a fresh build.
+  echo "🔄 Restarting $BUILDKIT_SMOKE_CTR to verify clean restart with persisted runtime volume..."
+  docker restart "$BUILDKIT_SMOKE_CTR" >/dev/null
+  BK_RESTART_HEALTHY="0"
+  for _ in {1..30}; do
+    if [[ "$(docker inspect "$BUILDKIT_SMOKE_CTR" --format '{{.State.Health.Status}}' 2>/dev/null || true)" == "healthy" ]]; then
+      BK_RESTART_HEALTHY="1"
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$BK_RESTART_HEALTHY" != "1" ]]; then
+    echo "❌ FAIL: $BUILDKIT_SMOKE_CTR did not become healthy after restart with persisted /run/user/1000 volume"
+    docker logs "$BUILDKIT_SMOKE_CTR" || true
+    exit 1
+  fi
+  docker run --rm \
+    --network reapd-control-internal \
+    -e DOCKER_HOST=tcp://reapd-socket-proxy:2375 \
+    -v "$BUILDKIT_SOCK_VOL:/run/user/1000" \
+    -v "$TMP_BUILD_PROBE_DIR:/probe:ro" \
+    --entrypoint sh \
+    "$WORKER_PROD_IMAGE" \
+    -eu -c "
+      docker buildx create --driver remote --name reapd-isolated-buildkit unix:///run/user/1000/buildkit/buildkitd.sock >/dev/null
+      docker buildx build \
+        --builder reapd-isolated-buildkit \
+        --progress=plain \
+        --no-cache \
+        --network none \
+        --file /probe/Dockerfile.offline \
+        --load \
+        --tag '$BUILD_PROBE_IMAGE' \
+        /probe
+    "
+  echo "✅ Verified BuildKit build-time RUN isolation (Compose prod buildkit + restart persistence + AppArmor userns proof + all DROP counters + public registry HTTPS + --network=none)"
 fi
 
 echo "✅ PASS: Phase 7a verification gate complete (prod Dockerfiles + compose + gVisor runsc + DOCKER-USER network isolation)"
