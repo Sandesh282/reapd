@@ -55,14 +55,22 @@ export function parseBuildNetworkMode(
  * Parses and validates `REAPD_BUILDKIT_HOST` (e.g. `unix:///run/user/1000/buildkit/buildkitd.sock`).
  * In production (`NODE_ENV=production`), fails closed when unset and requires a `unix://`
  * socket endpoint (unauthenticated `tcp://` is disallowed in production).
+ * When `opts.requireIsolatedBuildkit` is true (e.g. external fork PR builds), fails closed
+ * if `REAPD_BUILDKIT_HOST` is unset in EVERY environment.
  */
 export function parseBuildkitHost(
   env: Record<string, string | undefined> = process.env,
+  opts?: { requireIsolatedBuildkit?: boolean },
 ): string | undefined {
   const raw = env['REAPD_BUILDKIT_HOST']?.trim();
   const isProd = (env['NODE_ENV'] ?? '').trim().toLowerCase() === 'production';
 
   if (!raw) {
+    if (opts?.requireIsolatedBuildkit) {
+      throw new Error(
+        'REAPD_BUILDKIT_HOST is required for fork PR builds in every environment so untrusted Dockerfile RUN steps execute in the isolated BuildKit daemon',
+      );
+    }
     if (isProd) {
       throw new Error(
         'REAPD_BUILDKIT_HOST is required in production so Dockerfile RUN steps execute in the isolated BuildKit daemon',
@@ -292,6 +300,11 @@ export interface BuildImageOptions {
   buildArgs?: Record<string, string>;
   /** Optional dynamic secret values scrubbed from stderr lines before tail truncation. */
   secretValues?: readonly string[];
+  /**
+   * When true (external fork PR builds), fails closed if `REAPD_BUILDKIT_HOST` is unset
+   * in EVERY environment so fork `Dockerfile` `RUN` steps never fall back to the host engine.
+   */
+  requireIsolatedBuildkit?: boolean;
   /** Cancellation signal */
   signal: AbortSignal;
   /** Callback invoked for every build log line */
@@ -455,7 +468,9 @@ export async function buildDockerImage(
     `tcp://${process.env['DOCKER_PROXY_HOST'] ?? '127.0.0.1'}:${process.env['DOCKER_PROXY_PORT'] ?? '2375'}`;
 
   const buildNetwork = parseBuildNetworkMode(process.env['REAPD_BUILD_NETWORK']);
-  const buildkitHost = parseBuildkitHost(process.env);
+  const buildkitHost = parseBuildkitHost(process.env, {
+    ...(opts.requireIsolatedBuildkit ? { requireIsolatedBuildkit: true } : {}),
+  });
 
   const buildArgKeys: string[] = [];
   const buildArgEnv: Record<string, string> = {};

@@ -140,3 +140,52 @@ test('runProcess rejects with timeout Error (not AbortError) when AbortSignal.ti
     }
   );
 });
+
+test('cloneRepoAtSha fetches refs/pull/<n>/head for fork PRs and aborts on SHA mismatch', async () => {
+  const repoDir = await mkdtemp(join(tmpdir(), 'reapd-fork-ref-test-'));
+  let workDir: string | undefined;
+  try {
+    initTestRepo(repoDir);
+    await writeFile(join(repoDir, 'file.txt'), 'commit-1\n');
+    execFileSync('git', ['add', '.'], { cwd: repoDir });
+    execFileSync('git', ['commit', '--quiet', '-m', 'first'], { cwd: repoDir });
+    const sha1 = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
+
+    await writeFile(join(repoDir, 'file.txt'), 'commit-2\n');
+    execFileSync('git', ['add', '.'], { cwd: repoDir });
+    execFileSync('git', ['commit', '--quiet', '-m', 'second'], { cwd: repoDir });
+    const sha2 = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
+
+    // Point refs/pull/42/head at sha2
+    execFileSync('git', ['update-ref', 'refs/pull/42/head', sha2], { cwd: repoDir });
+
+    // Matching approved SHA succeeds
+    const matched = await cloneRepoAtSha({
+      repoUrl: repoDir,
+      commitSha: sha2,
+      fetchRef: 'refs/pull/42/head',
+      deploymentId: 'unit-test-fork-match',
+      signal: new AbortController().signal,
+    });
+    workDir = matched.workDir;
+    assert.equal(matched.resolvedSha, sha2);
+    await matched.cleanup();
+    workDir = undefined;
+
+    // Stale approved SHA (sha1 while refs/pull/42/head moved to sha2) must fail closed
+    await assert.rejects(
+      () =>
+        cloneRepoAtSha({
+          repoUrl: repoDir,
+          commitSha: sha1,
+          fetchRef: 'refs/pull/42/head',
+          deploymentId: 'unit-test-fork-mismatch',
+          signal: new AbortController().signal,
+        }),
+      /Checked-out commit SHA mismatch/,
+    );
+  } finally {
+    await rm(repoDir, { recursive: true, force: true });
+    if (workDir) await rm(workDir, { recursive: true, force: true });
+  }
+});

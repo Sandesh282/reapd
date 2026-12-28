@@ -13,6 +13,8 @@ export interface CloneRepoOptions {
   repoUrl: string;
   /** Exact 40-char commit SHA (or ref/branch for local testing) */
   commitSha: string;
+  /** Optional explicit remote ref to fetch (e.g. `refs/pull/42/head` for fork PRs); defaults to `commitSha` */
+  fetchRef?: string;
   /** Unique deployment identifier used to namespace the temp folder */
   deploymentId: string;
   /** Optional GitHub installation token for private repos */
@@ -42,7 +44,14 @@ export async function cloneRepoAtSha(opts: CloneRepoOptions): Promise<CloneResul
   if (!opts.commitSha || opts.commitSha.startsWith('-') || /[\s\0]/.test(opts.commitSha)) {
     throw new Error(`Invalid commitSha or ref: ${JSON.stringify(opts.commitSha)}`);
   }
+  if (
+    opts.fetchRef !== undefined &&
+    (!opts.fetchRef || opts.fetchRef.startsWith('-') || /[\s\0]/.test(opts.fetchRef))
+  ) {
+    throw new Error(`Invalid fetchRef: ${JSON.stringify(opts.fetchRef)}`);
+  }
 
+  const fetchTarget = opts.fetchRef ?? opts.commitSha;
   const workDir = await mkdtemp(join(tmpdir(), `reapd-build-${opts.deploymentId}-`));
 
   const cleanup = async (): Promise<void> => {
@@ -60,8 +69,8 @@ export async function cloneRepoAtSha(opts: CloneRepoOptions): Promise<CloneResul
 
     await git(['init', '--quiet']);
     await git(['remote', 'add', 'origin', '--', opts.repoUrl]);
-    // '--' prevents a sha that starts with '-' from being parsed as a flag
-    await git(['fetch', '--depth', '1', '--no-tags', 'origin', '--', opts.commitSha]);
+    // '--' prevents a sha/ref that starts with '-' from being parsed as a flag
+    await git(['fetch', '--depth', '1', '--no-tags', 'origin', '--', fetchTarget]);
     await git(['checkout', '--quiet', 'FETCH_HEAD']);
 
     let resolvedSha = '';
@@ -79,6 +88,14 @@ export async function cloneRepoAtSha(opts: CloneRepoOptions): Promise<CloneResul
     if (!resolvedSha) {
       throw new Error(
         `Could not resolve HEAD SHA after checkout (commitSha=${opts.commitSha})`
+      );
+    }
+
+    // Hard TOCTOU guard: whenever an exact 40-char SHA was approved/expected (including
+    // `refs/pull/<n>/head` fork clones), abort immediately if HEAD resolved to another commit.
+    if (/^[0-9a-f]{40}$/i.test(opts.commitSha) && resolvedSha.toLowerCase() !== opts.commitSha.toLowerCase()) {
+      throw new Error(
+        `Checked-out commit SHA mismatch for ${fetchTarget}: expected ${opts.commitSha.toLowerCase()}, got ${resolvedSha.toLowerCase()}`
       );
     }
 

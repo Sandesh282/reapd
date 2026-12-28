@@ -7,6 +7,7 @@ import { z } from 'zod';
 export const GitHubUserSchema = z.object({
   login: z.string().max(128),
   id: z.number().int().positive(),
+  type: z.string().max(32).optional(),
 });
 
 export const GitHubRefSchema = z.object({
@@ -54,8 +55,39 @@ export const PullRequestWebhookPayloadSchema = z.object({
   sender: GitHubUserSchema,
 });
 
+export const IssueCommentWebhookPayloadSchema = z.object({
+  action: z.enum(['created', 'edited', 'deleted']),
+  issue: z.object({
+    number: z.number().int().positive(),
+    title: z.string().max(512),
+    state: z.enum(['open', 'closed']),
+    pull_request: z.object({ url: z.string().optional() }).passthrough().optional(),
+  }),
+  comment: z.object({
+    id: z.number().int().positive(),
+    body: z.string().max(65_536),
+    user: GitHubUserSchema,
+  }),
+  repository: GitHubRepositorySchema,
+  installation: z.object({ id: z.number().int().positive() }).optional(),
+  sender: GitHubUserSchema,
+});
+
+const FORK_PREVIEW_COMMAND_REGEX = /^\/reapd\s+preview\s+([0-9a-f]{40})$/i;
+
+/**
+ * Parses a strict fork preview approval comment: `/reapd preview <40-char hex sha>`.
+ * Requires the entire trimmed comment body to match so quoted replies (`> /reapd preview ...`),
+ * bare `/reapd preview`, abbreviated SHAs, or embedded commands never trigger a build.
+ */
+export function parseForkPreviewApprovalCommand(body: string): string | null {
+  const match = FORK_PREVIEW_COMMAND_REGEX.exec(body.trim());
+  return match?.[1] ? match[1].toLowerCase() : null;
+}
+
 // Derived TypeScript types — never define these manually
 export type PullRequestWebhookPayload = z.infer<typeof PullRequestWebhookPayloadSchema>;
+export type IssueCommentWebhookPayload = z.infer<typeof IssueCommentWebhookPayloadSchema>;
 export type GitHubPullRequest = z.infer<typeof GitHubPullRequestSchema>;
 export type GitHubRepository = z.infer<typeof GitHubRepositorySchema>;
 
@@ -65,8 +97,8 @@ export type GitHubRepository = z.infer<typeof GitHubRepositorySchema>;
  */
 export interface VerifiedPrWebhook {
   deliveryId: string;
-  eventType: 'pull_request';
-  action: 'opened' | 'synchronize' | 'reopened' | 'closed';
+  eventType: 'pull_request' | 'issue_comment';
+  action: 'opened' | 'synchronize' | 'reopened' | 'closed' | 'approved';
   prNumber: number;
   prTitle: string;
   commitSha: string;
@@ -75,5 +107,7 @@ export interface VerifiedPrWebhook {
   repoId: string;          // UUID of the repositories row
   installationId: number;
   ttlSeconds: number;
+  /** True when the deployment originates from an approved external fork PR. */
+  isFork?: boolean;
 }
 

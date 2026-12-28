@@ -23,7 +23,8 @@ export const deploymentsTotal = new Counter({
 
 /**
  * Total verified GitHub App webhook requests received.
- * Labels: event = pull_request | ping | other, action = opened | synchronize | reopened | closed | other
+ * Labels: event = pull_request | issue_comment | ping | other,
+ *         action = opened | synchronize | reopened | closed | created | other
  */
 export const webhookRequestsTotal = new Counter({
   name: 'reapd_webhook_requests_total',
@@ -34,7 +35,8 @@ export const webhookRequestsTotal = new Counter({
 
 /**
  * Total rejected or ignored GitHub webhook deliveries by security/idempotency reason.
- * Labels: reason = invalid_signature | invalid_headers | malformed_json | fork_rejected | duplicate
+ * Labels: reason = invalid_signature | invalid_headers | malformed_json | fork_rejected |
+ *                  fork_approval_denied | fork_sha_mismatch | duplicate
  */
 export const webhookRejectionsTotal = new Counter({
   name: 'reapd_webhook_rejections_total',
@@ -51,12 +53,15 @@ for (const status of ['SUPERSEDED', 'EXPIRED'] as const) {
 for (const action of ['opened', 'synchronize', 'reopened', 'closed'] as const) {
   webhookRequestsTotal.labels({ event: 'pull_request', action }).inc(0);
 }
+webhookRequestsTotal.labels({ event: 'issue_comment', action: 'created' }).inc(0);
 webhookRequestsTotal.labels({ event: 'ping', action: 'other' }).inc(0);
 for (const reason of [
   'invalid_signature',
   'invalid_headers',
   'malformed_json',
   'fork_rejected',
+  'fork_approval_denied',
+  'fork_sha_mismatch',
   'duplicate',
 ] as const) {
   webhookRejectionsTotal.labels({ reason }).inc(0);

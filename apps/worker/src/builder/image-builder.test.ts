@@ -510,3 +510,42 @@ void test('buildDockerImage rejects BUILDKIT_/BUILDX_/DOCKER_ buildArgs and pass
     await rm(repoDir, { recursive: true, force: true });
   }
 });
+
+void test('fork builds fail closed when REAPD_BUILDKIT_HOST is unset in every environment (dev, test, prod)', async () => {
+  for (const nodeEnv of [undefined, 'development', 'test', 'production']) {
+    assert.throws(
+      () => parseBuildkitHost({ NODE_ENV: nodeEnv }, { requireIsolatedBuildkit: true }),
+      /REAPD_BUILDKIT_HOST is required for fork PR builds/,
+    );
+  }
+
+  const repoDir = await mkdtemp(join(tmpdir(), 'reapd-fork-buildkit-req-'));
+  const prevBuildkitHost = process.env['REAPD_BUILDKIT_HOST'];
+  const prevNodeEnv = process.env['NODE_ENV'];
+  try {
+    await writeFile(join(repoDir, 'Dockerfile'), 'FROM scratch\n');
+    delete process.env['REAPD_BUILDKIT_HOST'];
+    process.env['NODE_ENV'] = 'development';
+
+    await assert.rejects(
+      () =>
+        buildDockerImage({
+          contextDir: repoDir,
+          requireIsolatedBuildkit: true,
+          imageTag: 'reapd-pr-401:g1-abcdef0',
+          deploymentId: 'dep-401',
+          signal: new AbortController().signal,
+          runProcessImpl: async () => {
+            throw new Error('should never invoke docker when REAPD_BUILDKIT_HOST is unset for a fork');
+          },
+        }),
+      /REAPD_BUILDKIT_HOST is required for fork PR builds/,
+    );
+  } finally {
+    if (prevBuildkitHost === undefined) delete process.env['REAPD_BUILDKIT_HOST'];
+    else process.env['REAPD_BUILDKIT_HOST'] = prevBuildkitHost;
+    if (prevNodeEnv === undefined) delete process.env['NODE_ENV'];
+    else process.env['NODE_ENV'] = prevNodeEnv;
+    await rm(repoDir, { recursive: true, force: true });
+  }
+});

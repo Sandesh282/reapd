@@ -131,15 +131,17 @@ export async function ingestPullRequestWebhook(
     }
 
     // ── Step 4b: Insert new QUEUED deployment + initial audit event ──────────
+    const isFork = payload.isFork ?? false;
     const newDeploys = await tx.execute<{ id: string }>(sql`
       INSERT INTO deployments (
-        pull_request_id, commit_sha, generation, subdomain, status, expires_at
+        pull_request_id, commit_sha, generation, subdomain, is_fork, status, expires_at
       )
       VALUES (
         ${pr.id},
         ${payload.commitSha},
         ${pr.latest_generation},
         ${'pr-' + payload.prNumber},
+        ${isFork},
         'QUEUED',
         NOW() + (${payload.ttlSeconds} * INTERVAL '1 second')
       )
@@ -147,16 +149,143 @@ export async function ingestPullRequestWebhook(
     `);
 
     const newDeploy = newDeploys[0]!;
+    const queueReason = isFork
+      ? 'Fork preview approved by maintainer comment'
+      : 'Webhook received and verified';
 
     await tx.execute(sql`
       INSERT INTO deployment_events (deployment_id, from_status, to_status, reason)
-      VALUES (${newDeploy.id}, NULL, 'QUEUED', 'Webhook received and verified')
+      VALUES (${newDeploy.id}, NULL, 'QUEUED', ${queueReason})
     `);
 
     return {
       duplicate: false,
       newDeploymentId: newDeploy.id,
       supersededIds: superseded.map((r) => r.id),
+    };
+  });
+}
+
+export interface SupersedeForkPrInput {
+  deliveryId: string;
+  repoId: string;
+  prNumber: number;
+  commitSha: string;
+  branchName: string;
+}
+
+export interface SupersedeForkPrResult {
+  duplicate: boolean;
+  supersededIds: string[];
+  expiredIds: string[];
+}
+
+/**
+ * Handles `pull_request.synchronize` for an external fork PR without enqueuing a build.
+ *
+ * Atomically:
+ *  1. Gates on `delivery_id` uniqueness in `webhook_deliveries`
+ *  2. Locks the existing `pull_requests` row (returns a no-op if the fork PR was never approved)
+ *  3. Supersedes in-flight deployments and expires `LIVE` deployments ONLY where
+ *     `commit_sha` differs from the event's head SHA (so a late-delivered `synchronize`
+ *     for an already-approved SHA never cancels or expires that approved deployment)
+ *  4. Increments `pull_requests.latest_generation` whenever any deployment was revoked so
+ *     racing workers are fenced from transitioning to `STARTING`/`TESTING`/`LIVE`.
+ */
+export async function supersedeForkPullRequestDeployments(
+  db: DrizzleClient,
+  input: SupersedeForkPrInput
+): Promise<SupersedeForkPrResult> {
+  return db.transaction(async (tx) => {
+    const delivered = await tx.execute<{ delivery_id: string }>(sql`
+      INSERT INTO webhook_deliveries (delivery_id, event_type)
+      VALUES (${input.deliveryId}, 'pull_request')
+      ON CONFLICT (delivery_id) DO NOTHING
+      RETURNING delivery_id
+    `);
+
+    if (delivered.length === 0) {
+      return { duplicate: true, supersededIds: [], expiredIds: [] };
+    }
+
+    const prs = await tx.execute<{ id: string; latest_generation: number }>(sql`
+      SELECT id, latest_generation
+      FROM pull_requests
+      WHERE repo_id = ${input.repoId}
+        AND pr_number = ${input.prNumber}
+      FOR UPDATE
+    `);
+
+    const pr = prs[0];
+    if (!pr) {
+      return { duplicate: false, supersededIds: [], expiredIds: [] };
+    }
+
+    const targetSha = input.commitSha.trim().toLowerCase();
+    const nextGen = pr.latest_generation + 1;
+    const supersedeReason = `Fork PR #${input.prNumber} pushed new commit ${targetSha.slice(0, 7)} (approval revoked, gen ${nextGen})`;
+    const expireReason = `Fork PR #${input.prNumber} pushed new commit ${targetSha.slice(0, 7)} (approval revoked)`;
+
+    const superseded = await tx.execute<{ id: string; status: string }>(sql`
+      UPDATE deployments
+      SET
+        status         = 'SUPERSEDED',
+        failure_reason = ${supersedeReason},
+        updated_at     = NOW()
+      WHERE pull_request_id = ${pr.id}
+        AND status IN ('QUEUED', 'BUILDING', 'STARTING', 'TESTING')
+        AND LOWER(TRIM(commit_sha)) <> ${targetSha}
+      RETURNING id, status
+    `);
+
+    const expired = await tx.execute<{ id: string }>(sql`
+      UPDATE deployments
+      SET
+        status     = 'EXPIRED',
+        updated_at = NOW()
+      WHERE pull_request_id = ${pr.id}
+        AND status = 'LIVE'
+        AND LOWER(TRIM(commit_sha)) <> ${targetSha}
+      RETURNING id
+    `);
+
+    if (superseded.length > 0 || expired.length > 0) {
+      await tx.execute(sql`
+        UPDATE pull_requests
+        SET latest_generation = ${nextGen},
+            branch_name       = ${input.branchName}
+        WHERE id = ${pr.id}
+      `);
+
+      for (const old of superseded) {
+        await tx.execute(sql`
+          INSERT INTO deployment_events (deployment_id, from_status, to_status, reason)
+          VALUES (
+            ${old.id},
+            ${old.status}::deployment_status,
+            'SUPERSEDED',
+            ${supersedeReason}
+          )
+        `);
+      }
+
+      for (const exp of expired) {
+        await tx.execute(sql`
+          INSERT INTO deployment_events (deployment_id, from_status, to_status, reason)
+          VALUES (
+            ${exp.id},
+            'LIVE'::deployment_status,
+            'EXPIRED'::deployment_status,
+            ${expireReason}
+          )
+        `);
+      }
+    }
+
+    return {
+      duplicate: false,
+      supersededIds: superseded.map((r) => r.id),
+      expiredIds: expired.map((r) => r.id),
     };
   });
 }

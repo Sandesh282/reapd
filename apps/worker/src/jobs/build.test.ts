@@ -1,7 +1,7 @@
 // apps/worker/src/jobs/build.test.ts
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createSanitizedBuildError } from './build.js';
+import { createSanitizedBuildError, resolveBuildIsolationPolicy } from './build.js';
 
 void test('createSanitizedBuildError strips raw message, original stack frames, and cause from rethrown errors', () => {
   const secret = 'super_secret_repo_token_987654';
@@ -30,4 +30,31 @@ void test('createSanitizedBuildError strips raw message, original stack frames, 
   const boundaryErr = new Error(`${'a'.repeat(505)}${secret}`);
   const boundaryResult = createSanitizedBuildError(boundaryErr, [secret]);
   assert.equal(boundaryResult.reason, `${'a'.repeat(505)}[REDACTED]`.slice(0, 512));
+});
+
+void test('resolveBuildIsolationPolicy withholds repo env vars, isolates cache per PR, fetches pull ref, and requires isolated BuildKit on forks', () => {
+  const forkPolicy = resolveBuildIsolationPolicy({
+    owner: 'org',
+    name: 'repo',
+    prNumber: 42,
+    isFork: true,
+  });
+  assert.deepEqual(forkPolicy, {
+    loadRepoEnvVars: false,
+    requireIsolatedBuildkit: true,
+    cacheNamespace: 'org/repo/pr-42',
+    fetchRef: 'refs/pull/42/head',
+  });
+
+  const sameRepoPolicy = resolveBuildIsolationPolicy({
+    owner: 'org',
+    name: 'repo',
+    prNumber: 42,
+    isFork: false,
+  });
+  assert.deepEqual(sameRepoPolicy, {
+    loadRepoEnvVars: true,
+    requireIsolatedBuildkit: false,
+    cacheNamespace: 'org/repo',
+  });
 });
