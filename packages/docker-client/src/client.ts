@@ -124,7 +124,11 @@ export async function createPreviewContainer(
   const containerName = `reapd-${opts.subdomain}`; // subdomain is the bare label, e.g. "pr-104"
   const traefikRouter = opts.subdomain; // e.g. "pr-104"
 
-  const envArray = Object.entries(opts.env ?? {}).map(
+  const effectiveEnv: Record<string, string> = {
+    PORT: String(appPort),
+    ...(opts.env ?? {}),
+  };
+  const envArray = Object.entries(effectiveEnv).map(
     ([k, v]) => `${k}=${v}`
   );
   const runtime = resolveContainerRuntime(opts.runtime);

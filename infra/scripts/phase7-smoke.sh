@@ -198,7 +198,7 @@ if [[ "$API_UID" == "0" || "$WORKER_UID" == "0" ]]; then
   echo "❌ FAIL: production images must run as non-root user (got api=$API_UID, worker=$WORKER_UID)"
   exit 1
 fi
-docker run --rm --entrypoint sh "$WORKER_PROD_IMAGE" -c "git --version >/dev/null && docker --version >/dev/null && docker buildx version >/dev/null && test -d /var/lib/reapd-build && test -w /var/lib/reapd-build"
+docker run --rm --entrypoint sh "$WORKER_PROD_IMAGE" -c "git --version >/dev/null && docker --version >/dev/null && docker buildx version >/dev/null && nixpacks --version >/dev/null && test -d /var/lib/reapd-build && test -w /var/lib/reapd-build"
 # The CMD is `node --import tsx ...`; prove tsx resolves inside both images (it's a devDependency,
 # so an `npm ci` that omits dev deps under NODE_ENV=production would crash the container on start).
 for img in "$API_PROD_IMAGE" "$WORKER_PROD_IMAGE"; do

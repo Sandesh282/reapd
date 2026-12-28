@@ -8,6 +8,11 @@ import { isAbsolute, join, sep } from 'node:path';
 import { AbortError } from '@reapd/docker-client';
 import { isReservedEnvVarKey } from '@reapd/types';
 import { redactSecrets } from '../logs/log-sink.js';
+import {
+  generateNixpacksBuild,
+  parseEnableAutobuild,
+  type GeneratedNixpacksBuild,
+} from './nixpacks.js';
 import { runProcess } from './run-process.js';
 
 const DEFAULT_BUILD_TIMEOUT_MS = 5 * 60 * 1000;
@@ -305,6 +310,24 @@ export interface BuildImageOptions {
    * in EVERY environment so fork `Dockerfile` `RUN` steps never fall back to the host engine.
    */
   requireIsolatedBuildkit?: boolean;
+  /**
+   * Application port passed to Nixpacks (`--env PORT=<port>`, final-stage `ENV PORT=<port>`,
+   * and Docker `--build-arg PORT`) when autobuild generates a Dockerfile. Defaults to 3000.
+   */
+  port?: number;
+  /**
+   * Optional override for `REAPD_ENABLE_AUTOBUILD`. When omitted, parsed via
+   * `parseEnableAutobuild(process.env['REAPD_ENABLE_AUTOBUILD'])` (default: false).
+   */
+  enableAutobuild?: boolean;
+  /**
+   * Whether autobuild is permitted for this deployment (default: true).
+   * Fork PR deployments set this to `false` so forks NEVER invoke Nixpacks even when
+   * `REAPD_ENABLE_AUTOBUILD=true`.
+   */
+  allowAutobuild?: boolean;
+  /** Optional Nixpacks binary path override for unit tests; defaults to `REAPD_NIXPACKS_BIN` / `nixpacks`. */
+  nixpacksBin?: string;
   /** Cancellation signal */
   signal: AbortSignal;
   /** Callback invoked for every build log line */
@@ -321,6 +344,26 @@ export interface BuildImageResult {
 export interface ResolvedBuildTargets {
   targetDir: string;
   dockerfilePath: string;
+}
+
+/**
+ * Thrown by `resolveBuildTargets` ONLY when no explicit `dockerfile` was configured and
+ * neither `<targetDir>/Dockerfile` nor the non-prod `sample-app/Dockerfile` exists.
+ * Allows `buildDockerImage` to enforce strict precedence:
+ *   configured dockerfile -> Dockerfile -> autobuild (when enabled and allowed).
+ */
+export class MissingDockerfileError extends Error {
+  readonly targetDir: string;
+  readonly resolvedContext: string;
+  readonly candidateDockerfile: string;
+
+  constructor(targetDir: string, resolvedContext: string, candidateDockerfile: string) {
+    super(`No Dockerfile found at ${candidateDockerfile}`);
+    this.name = 'MissingDockerfileError';
+    this.targetDir = targetDir;
+    this.resolvedContext = resolvedContext;
+    this.candidateDockerfile = candidateDockerfile;
+  }
 }
 
 function isStrictlyInsideRepo(resolvedCandidate: string, resolvedRoot: string): boolean {
@@ -422,10 +465,10 @@ export async function resolveBuildTargets(opts: {
         ) {
           throw fallbackErr;
         }
-        throw new Error(`No Dockerfile found at ${candidateDockerfile}`);
+        throw new MissingDockerfileError(targetDir, resolvedContext, candidateDockerfile);
       }
     } else {
-      throw new Error(`No Dockerfile found at ${candidateDockerfile}`);
+      throw new MissingDockerfileError(targetDir, resolvedContext, candidateDockerfile);
     }
   }
 
@@ -456,12 +499,6 @@ export async function buildDockerImage(
     throw new AbortError('Image build aborted before start');
   }
 
-  const { targetDir, dockerfilePath } = await resolveBuildTargets({
-    contextDir: opts.contextDir,
-    ...(opts.subpath !== undefined ? { subpath: opts.subpath } : {}),
-    ...(opts.dockerfile !== undefined ? { dockerfile: opts.dockerfile } : {}),
-  });
-
   const startedAt = Date.now();
   const dockerHost =
     process.env['DOCKER_HOST'] ??
@@ -472,58 +509,127 @@ export async function buildDockerImage(
     ...(opts.requireIsolatedBuildkit ? { requireIsolatedBuildkit: true } : {}),
   });
 
-  const buildArgKeys: string[] = [];
-  const buildArgEnv: Record<string, string> = {};
+  const userBuildArgKeys: string[] = [];
+  const userBuildArgEnv: Record<string, string> = {};
   for (const [key, val] of Object.entries(opts.buildArgs ?? {})) {
     if (!BUILD_ARG_KEY_REGEX.test(key) || isReservedEnvVarKey(key)) {
       throw new Error(`Invalid or reserved build argument key "${key}"`);
     }
-    buildArgKeys.push(key);
-    buildArgEnv[key] = val;
+    userBuildArgKeys.push(key);
+    userBuildArgEnv[key] = val;
   }
 
-  const timeoutMs = opts.buildTimeoutMs ?? DEFAULT_BUILD_TIMEOUT_MS;
-  const buildTimeout = AbortSignal.timeout(timeoutMs);
-  const combined = AbortSignal.any([opts.signal, buildTimeout]);
-
   const runProcessFn = opts.runProcessImpl ?? runProcess;
-  const builderName = buildkitHost
-    ? await ensureRemoteBuilder(buildkitHost, dockerHost, opts.signal, buildTimeout, runProcessFn)
-    : undefined;
+  let targetDir: string;
+  let dockerfilePath: string;
+  let generatedAutobuild: GeneratedNixpacksBuild | null = null;
+  const effectiveBuildArgEnv: Record<string, string> = { ...userBuildArgEnv };
 
-  // We shell out to the `docker` CLI rather than going through dockerode because
-  // dockerode has no native BuildKit support — it speaks the old Image Build API
-  // which doesn't support cache mounts, multi-stage progress, or the /grpc control
-  // plane that BuildKit requires. In production (`REAPD_BUILDKIT_HOST` set), builds
-  // target the isolated `reapd-buildkit` daemon via `docker buildx build --load`.
-  const args = buildDockerArgs({
-    ...(builderName ? { builderName } : {}),
-    buildNetwork,
-    dockerfilePath,
-    ...(opts.cacheNamespace ? { cacheNamespace: opts.cacheNamespace } : {}),
-    ...(buildArgKeys.length > 0 ? { buildArgKeys } : {}),
-    imageTag: opts.imageTag,
-    deploymentId: opts.deploymentId,
-    ...(opts.subdomain ? { subdomain: opts.subdomain } : {}),
-    targetDir,
-  });
+  try {
+    const resolved = await resolveBuildTargets({
+      contextDir: opts.contextDir,
+      ...(opts.subpath !== undefined ? { subpath: opts.subpath } : {}),
+      ...(opts.dockerfile !== undefined ? { dockerfile: opts.dockerfile } : {}),
+    });
+    targetDir = resolved.targetDir;
+    dockerfilePath = resolved.dockerfilePath;
+  } catch (resolveErr: unknown) {
+    if (!(resolveErr instanceof MissingDockerfileError)) {
+      throw resolveErr;
+    }
 
-  await runProcessFn({
-    cmd: 'docker',
-    args,
-    cwd: targetDir,
-    env: {
-      ...buildArgEnv,
-      DOCKER_BUILDKIT: '1',
-      DOCKER_HOST: dockerHost,
-    },
-    signal: combined,
-    onLog: opts.onLog,
-    redactLine: (line) => redactSecrets(line, opts.secretValues),
-  });
+    // Fork deployments NEVER run Nixpacks, even with REAPD_ENABLE_AUTOBUILD=true.
+    if (opts.allowAutobuild === false) {
+      throw new Error(
+        `${resolveErr.message}: fork PRs need a Dockerfile (Nixpacks autobuild is disabled for fork deployments)`,
+      );
+    }
 
-  return {
-    imageTag: opts.imageTag,
-    buildDurationMs: Date.now() - startedAt,
-  };
+    const enableAutobuild =
+      opts.enableAutobuild ?? parseEnableAutobuild(process.env['REAPD_ENABLE_AUTOBUILD']);
+    if (!enableAutobuild) {
+      throw new Error(
+        `${resolveErr.message} (set REAPD_ENABLE_AUTOBUILD=true to enable zero-Dockerfile Nixpacks autobuild)`,
+      );
+    }
+
+    const effectivePort = opts.port ?? 3000;
+    opts.onLog?.(
+      'stdout',
+      `[reapd] No Dockerfile found in ${resolveErr.targetDir}; generating build plan with Nixpacks (PORT=${effectivePort})...`,
+    );
+
+    generatedAutobuild = await generateNixpacksBuild({
+      targetDir: resolveErr.targetDir,
+      resolvedRepoRoot: resolveErr.resolvedContext,
+      port: effectivePort,
+      ...(userBuildArgKeys.length > 0 ? { extraBuildArgKeys: userBuildArgKeys } : {}),
+      signal: opts.signal,
+      ...(opts.onLog ? { onLog: opts.onLog } : {}),
+      runProcessImpl: runProcessFn,
+      ...(opts.nixpacksBin !== undefined ? { nixpacksBin: opts.nixpacksBin } : {}),
+    });
+
+    targetDir = resolveErr.targetDir;
+    dockerfilePath = generatedAutobuild.dockerfilePath;
+
+    // Layer order: Nixpacks plan defaults < operator repo buildArgs < authoritative PORT
+    for (const [k, v] of Object.entries(generatedAutobuild.planBuildArgs)) {
+      if (!(k in effectiveBuildArgEnv)) {
+        effectiveBuildArgEnv[k] = v;
+      }
+    }
+    effectiveBuildArgEnv['PORT'] = String(effectivePort);
+  }
+
+  try {
+    const buildArgKeys = Object.keys(effectiveBuildArgEnv);
+    const timeoutMs = opts.buildTimeoutMs ?? DEFAULT_BUILD_TIMEOUT_MS;
+    const buildTimeout = AbortSignal.timeout(timeoutMs);
+    const combined = AbortSignal.any([opts.signal, buildTimeout]);
+
+    const builderName = buildkitHost
+      ? await ensureRemoteBuilder(buildkitHost, dockerHost, opts.signal, buildTimeout, runProcessFn)
+      : undefined;
+
+    // We shell out to the `docker` CLI rather than going through dockerode because
+    // dockerode has no native BuildKit support — it speaks the old Image Build API
+    // which doesn't support cache mounts, multi-stage progress, or the /grpc control
+    // plane that BuildKit requires. In production (`REAPD_BUILDKIT_HOST` set), builds
+    // target the isolated `reapd-buildkit` daemon via `docker buildx build --load`.
+    const args = buildDockerArgs({
+      ...(builderName ? { builderName } : {}),
+      buildNetwork,
+      dockerfilePath,
+      ...(opts.cacheNamespace ? { cacheNamespace: opts.cacheNamespace } : {}),
+      ...(buildArgKeys.length > 0 ? { buildArgKeys } : {}),
+      imageTag: opts.imageTag,
+      deploymentId: opts.deploymentId,
+      ...(opts.subdomain ? { subdomain: opts.subdomain } : {}),
+      targetDir,
+    });
+
+    await runProcessFn({
+      cmd: 'docker',
+      args,
+      cwd: targetDir,
+      env: {
+        ...effectiveBuildArgEnv,
+        DOCKER_BUILDKIT: '1',
+        DOCKER_HOST: dockerHost,
+      },
+      signal: combined,
+      onLog: opts.onLog,
+      redactLine: (line) => redactSecrets(line, opts.secretValues),
+    });
+
+    return {
+      imageTag: opts.imageTag,
+      buildDurationMs: Date.now() - startedAt,
+    };
+  } finally {
+    if (generatedAutobuild) {
+      await generatedAutobuild.cleanup();
+    }
+  }
 }

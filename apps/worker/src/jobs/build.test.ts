@@ -32,7 +32,7 @@ void test('createSanitizedBuildError strips raw message, original stack frames, 
   assert.equal(boundaryResult.reason, `${'a'.repeat(505)}[REDACTED]`.slice(0, 512));
 });
 
-void test('resolveBuildIsolationPolicy withholds repo env vars, isolates cache per PR, fetches pull ref, and requires isolated BuildKit on forks', () => {
+void test('resolveBuildIsolationPolicy withholds repo env vars, disables autobuild, isolates cache per PR, fetches pull ref, and requires isolated BuildKit on forks', () => {
   const forkPolicy = resolveBuildIsolationPolicy({
     owner: 'org',
     name: 'repo',
@@ -42,6 +42,7 @@ void test('resolveBuildIsolationPolicy withholds repo env vars, isolates cache p
   assert.deepEqual(forkPolicy, {
     loadRepoEnvVars: false,
     requireIsolatedBuildkit: true,
+    allowAutobuild: false,
     cacheNamespace: 'org/repo/pr-42',
     fetchRef: 'refs/pull/42/head',
   });
@@ -55,6 +56,7 @@ void test('resolveBuildIsolationPolicy withholds repo env vars, isolates cache p
   assert.deepEqual(sameRepoPolicy, {
     loadRepoEnvVars: true,
     requireIsolatedBuildkit: false,
+    allowAutobuild: true,
     cacheNamespace: 'org/repo',
   });
 });

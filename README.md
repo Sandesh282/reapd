@@ -255,6 +255,7 @@ Key variables:
 | `REAPD_MAX_HEALTH_TIMEOUT_SEC` | Host ceiling for `reapd.json` `healthTimeoutSec` (default `120`, must fit inside reconciler stuck window) |
 | `REAPD_ENV_ENCRYPTION_KEY` | 32-byte AES-256-GCM key (64 hex chars) for encrypting per-repo env vars (`npm run env:init`) |
 | `REAPD_ADMIN_TOKEN` | Bearer token gating `PUT/GET/DELETE /api/repositories/:id/env` (`npm run env:init`) |
+| `REAPD_ENABLE_AUTOBUILD` | `true` to enable Nixpacks zero-Dockerfile autobuild fallback for same-repo PRs (default `false`; invalid values fail closed) |
 
 ### Per-Repository Manifest (`reapd.json`)
 
@@ -280,6 +281,28 @@ Target repositories can optionally commit a `reapd.json` at the repository root 
 ```
 
 `context` and an explicit `dockerfile` resolve relative to the **repository root** (matching `docker build --file docker/Dockerfile.web services/web`). When `dockerfile` is omitted, reapd uses `<context>/Dockerfile`. Other defaults are context `.`, port `3000`, `GET /health` (`30s`), `300s` build timeout, `512 MB` RAM (zero swap), `0.5 vCPU`, `100` PIDs, and smoke path `/`.
+
+### Zero-Dockerfile Autobuild (Nixpacks)
+
+When `REAPD_ENABLE_AUTOBUILD=true` is set (default `false`; any value other than `true`/`false`/`1`/`0` fails closed at worker startup), reapd can generate a Dockerfile with pinned, checksum-verified **Nixpacks `v1.41.0`** (`apps/worker/Dockerfile`) for standard web repositories that do not commit a `Dockerfile`:
+
+- **Strict precedence:**
+  1. Explicit `dockerfile` in `reapd.json` (or CLI `--dockerfile`) — fails closed if missing; never falls back.
+  2. `<context>/Dockerfile` — used when present; never invokes Nixpacks.
+  3. Nixpacks autobuild — invoked only when `REAPD_ENABLE_AUTOBUILD=true` and no Dockerfile exists.
+- **Fork PRs never run Nixpacks:** Even with `REAPD_ENABLE_AUTOBUILD=true`, external fork deployments fail closed before invoking Nixpacks (`fork PRs need a Dockerfile`).
+- **Verified frameworks** (all 6 fixtures under `fixtures/autobuild/` verified to build on isolated rootless BuildKit and serve HTTP `200` on `/health` and `/` under hardened container limits; set `healthPath` in `reapd.json` for apps without `/health`):
+  - **Express:** `package.json` with `scripts.start` binding `0.0.0.0:$PORT` (`engines.node: ">=20"` recommended).
+  - **Next.js:** `package.json` with `engines.node: ">=20"`, `scripts.build`, and `scripts.start` binding `-H 0.0.0.0 -p ${PORT:-3000}`.
+  - **Vite:** `package.json` with `engines.node: ">=20"`, `scripts.build`, `scripts.start` running `vite preview --host 0.0.0.0 --port ${PORT:-3000}`, and `preview.allowedHosts: true` in `vite.config.js` so Vite accepts `*.preview.localhost` Host headers.
+  - **FastAPI:** `requirements.txt` with `fastapi` and `uvicorn`, and `main.py` starting `uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "3000")))` under `if __name__ == "__main__":`.
+  - **Django:** `requirements.txt` with `django` and `gunicorn`, `manage.py`, and `settings.py` defining `WSGI_APPLICATION`, `DATABASES` (Nixpacks runs `python manage.py migrate && gunicorn <wsgi>`), and `ALLOWED_HOSTS` permitting `*.preview.localhost`.
+  - **Go:** `go.mod` + `main.go` listening on `0.0.0.0:$PORT`.
+- **Isolation & caveats:**
+  - Nixpacks runs with `inheritEnv: false` and a minimal env (`PATH`, `HOME`, `TMPDIR`, `NO_COLOR`) — zero GitHub tokens, DB/Redis credentials, encryption keys, or repo secrets. It only writes `.nixpacks/` files into a worker-owned temp directory (`--out`), never executes `build.sh`, and never builds through `socket-proxy` in production (images still build via isolated rootless `reapd-buildkit` with pinned `BUILDKIT_SYNTAX` and `BUILDKIT_CACHE_MOUNT_NS`, preserving #39).
+  - reapd appends `ENV PORT=<port>` to the final stage of the generated Dockerfile (including multi-stage Go builds) and passes `PORT=<port>` to the preview container.
+  - Repositories that already contain a `.nixpacks` path are rejected (symlink/overwrite protection). Repositories whose `.dockerignore` ignores `.nixpacks` will fail to copy generated `.nix` files.
+  - Nixpacks images run as `root` by default (relying on `CapDrop: ['ALL']`, `no-new-privileges`, resource limits, `runsc`, and host firewall isolation in production) and require outbound network access on cold caches to pull `ghcr.io/railwayapp/nixpacks` and Nix packages (incompatible with `REAPD_BUILD_NETWORK=none`).
 
 ### Per-Repository Environment Variables & Security Caveats
 
@@ -332,6 +355,7 @@ bash infra/scripts/phase3-smoke.sh    # Phase 3 — webhook HMAC
 bash infra/scripts/phase4-smoke.sh    # Phase 4 — superseding + reconciler
 bash infra/scripts/phase5-smoke.sh    # Phase 5 — SSE log streaming
 bash infra/scripts/phase6-smoke.sh    # Phase 6 — Playwright smoke + PR comment
+bash infra/scripts/autobuild-smoke.sh # Zero-Dockerfile Nixpacks autobuild -> LIVE
 ```
 
 > Phase 6 requires `npx --no-install playwright-core install chromium` (uses the locked `playwright-core` revision, not the latest unpinned `playwright` package).

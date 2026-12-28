@@ -104,15 +104,17 @@ export function createSanitizedBuildError(
 export interface BuildIsolationPolicy {
   loadRepoEnvVars: boolean;
   requireIsolatedBuildkit: boolean;
+  allowAutobuild: boolean;
   cacheNamespace: string;
   fetchRef?: string;
 }
 
 /**
  * Computes build-time isolation settings for a deployment.
- * External fork PR builds never receive repository env vars, always require an isolated
- * BuildKit daemon (`REAPD_BUILDKIT_HOST`), fetch via `refs/pull/<n>/head`, and use a
- * per-PR BuildKit cache namespace so a fork cannot poison the shared repository cache.
+ * External fork PR builds never receive repository env vars, never invoke Nixpacks autobuild,
+ * always require an isolated BuildKit daemon (`REAPD_BUILDKIT_HOST`), fetch via
+ * `refs/pull/<n>/head`, and use a per-PR BuildKit cache namespace so a fork cannot poison
+ * the shared repository cache.
  */
 export function resolveBuildIsolationPolicy(params: {
   owner: string;
@@ -124,6 +126,7 @@ export function resolveBuildIsolationPolicy(params: {
     return {
       loadRepoEnvVars: false,
       requireIsolatedBuildkit: true,
+      allowAutobuild: false,
       cacheNamespace: `${params.owner}/${params.name}/pr-${params.prNumber}`,
       fetchRef: `refs/pull/${params.prNumber}/head`,
     };
@@ -131,6 +134,7 @@ export function resolveBuildIsolationPolicy(params: {
   return {
     loadRepoEnvVars: true,
     requireIsolatedBuildkit: false,
+    allowAutobuild: true,
     cacheNamespace: `${params.owner}/${params.name}`,
   };
 }
@@ -371,6 +375,8 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
       const effectiveSubpath =
         job.data.subpath ?? (repoConfig.context !== '.' ? repoConfig.context : undefined);
       const effectiveDockerfile = job.data.subpath ? undefined : repoConfig.dockerfile;
+      // Ensure runtime container PORT always matches Traefik's loadbalancer.server.port
+      containerEnv['PORT'] = String(repoConfig.port);
 
       const buildStartMs = Date.now();
       let buildResultLabel: 'succeeded' | 'failed' | 'aborted' = 'failed';
@@ -380,9 +386,11 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
           contextDir: cloned.workDir,
           ...(effectiveSubpath ? { subpath: effectiveSubpath } : {}),
           ...(effectiveDockerfile ? { dockerfile: effectiveDockerfile } : {}),
+          port: repoConfig.port,
           buildTimeoutMs: repoConfig.buildTimeoutMs,
           cacheNamespace: buildPolicy.cacheNamespace,
           requireIsolatedBuildkit: buildPolicy.requireIsolatedBuildkit,
+          allowAutobuild: buildPolicy.allowAutobuild,
           ...(Object.keys(buildArgs).length > 0 ? { buildArgs } : {}),
           ...(secretValues.length > 0 ? { secretValues } : {}),
           imageTag,

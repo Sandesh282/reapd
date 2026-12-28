@@ -107,10 +107,12 @@ async function runUp(rawArgs: string[]): Promise<void> {
   const shortSha = cloned.resolvedSha.slice(0, 7);
   const imageTag = `reapd-${subdomain}:${shortSha}`;
   let repoConfig!: ResolvedReapdConfig;
+  let appPort = 3000;
 
   try {
     const loadedConfig = await loadRepoReapdConfig(cloned.workDir);
     repoConfig = loadedConfig.config;
+    appPort = values.port !== undefined ? Number(values.port) : repoConfig.port;
     if (loadedConfig.found) {
       console.log(
         `📋 Loaded reapd.json (context=${repoConfig.context}, dockerfile=${repoConfig.dockerfile ?? 'Dockerfile'}, port=${repoConfig.port}, health=${repoConfig.healthPath})`,
@@ -131,6 +133,7 @@ async function runUp(rawArgs: string[]): Promise<void> {
       imageTag,
       deploymentId,
       subdomain,
+      port: appPort,
       buildTimeoutMs: repoConfig.buildTimeoutMs,
       signal: ac.signal,
       onLog: (_stream: 'stdout' | 'stderr', line: string) =>
@@ -145,7 +148,6 @@ async function runUp(rawArgs: string[]): Promise<void> {
     });
   }
 
-  const appPort = values.port !== undefined ? Number(values.port) : repoConfig.port;
   const healthPath = values['health-path'] ?? repoConfig.healthPath;
 
   const docker = createDockerClient();
@@ -170,6 +172,7 @@ async function runUp(rawArgs: string[]): Promise<void> {
     memoryBytes: repoConfig.memoryBytes,
     nanoCpus: repoConfig.nanoCpus,
     pidsLimit: repoConfig.pidsLimit,
+    env: { PORT: String(appPort) },
   });
 
   const previewUrl = `https://${subdomain}.preview.localhost`;
