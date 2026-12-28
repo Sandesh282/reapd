@@ -288,8 +288,23 @@ Operators can store per-repository preview environment variables encrypted at re
 - **Short values (`< 8` characters) are not masked:** All repository env vars share one table without a separate secret-vs-plain flag (so plain config like `PORT=8080` or `DEBUG=1` is accepted). Values shorter than 8 characters are intentionally not masked in build/runtime logs; use ≥8-character secrets and avoid printing short sensitive values.
 - **Build args can appear in `docker history`:** Variables with `isBuildArg: true` are passed via `--build-arg <KEY>` (never `=VALUE` on argv) so they stay out of host `ps` listings, but Docker/BuildKit image history and layers can still retain build-arg values. Reserve `isBuildArg: true` for non-secret build configuration (such as `NEXT_PUBLIC_*`), not runtime secrets.
 - **Log masking is best-effort:** Redaction scrubs exact values and multiline lines (≥8 chars) before truncation, but encoded, hashed, or transformed output (for example base64, hex, URL-encoded, or split character-by-character) bypasses literal substring masking.
-- **All same-repo PRs receive the repository's secrets:** Fork PRs are rejected at the webhook boundary, but every collaborator who can open a PR from a branch on the same repository gets the repository's configured env vars during preview builds and runtime.
+- **All same-repo PRs receive the repository's secrets:** Fork PRs are rejected at the webhook boundary (and approved fork PRs never receive repository env vars), while every collaborator who can open a PR from a branch on the same repository gets the repository's configured env vars during preview builds and runtime.
 - **Reserved prefixes:** Keys starting with `REAPD_`, `BUILDKIT_`, `BUILDX_`, or `DOCKER_` (as well as runtime/linker keys like `PATH`, `LD_PRELOAD`, `NODE_OPTIONS`) are rejected.
+
+### Fork Pull Request Preview Approval
+
+External fork PRs **never** build automatically on `opened`, `reopened`, or `synchronize`. Maintainers can opt in per commit via SHA-pinned comment approval:
+
+1. **Command format:** A human collaborator (`type === "User"`) with `write` or `admin` permission on the base repository (verified live via GitHub's collaborator permission API; GitHub maps `maintain` to `write`; bots and labels are rejected) comments the exact single-line command on the open fork PR:
+   ```text
+   /reapd preview <40-char-head-sha>
+   ```
+2. **TOCTOU & clone verification:** `apps/api` verifies the PR is open, originates from a fork, and its live `head.sha` matches `<40-char-head-sha>` (failing closed on missing credentials or GitHub API errors). `apps/worker` fetches `refs/pull/<prNumber>/head` and aborts immediately if `HEAD` does not match the approved SHA.
+3. **Fork build isolation:** Deployments approved from forks persist `is_fork = true`, withhold **all** repository env vars/build args, use a per-PR BuildKit cache namespace (`<owner>/<repo>/pr-<n>`), and **fail closed if `REAPD_BUILDKIT_HOST` is unset in any environment**.
+4. **Automatic revocation on new pushes:** When a fork PR receives a `pull_request.synchronize` event for a different head SHA, reapd supersedes in-flight deployments, expires any `LIVE` deployment, publishes cancel signals for both, and enqueues nothing (late `synchronize` deliveries matching an already-approved SHA are ignored).
+5. **Operational & trust notes:**
+   - **Upgrade `reapd-worker` before subscribing the GitHub App to `Issue comments` webhooks**, so an older worker that does not enforce `is_fork` can never execute an approved fork deployment with repository secrets or a shared cache namespace.
+   - **The API process (`apps/api`) holds the GitHub App private key** (`GITHUB_PRIVATE_KEY` or `GITHUB_PRIVATE_KEY_PATH`) in order to mint short-lived, single-repo `metadata:read` + `pull_requests:read` installation tokens for live permission and PR head checks.
 
 ### 3. Start the infrastructure
 

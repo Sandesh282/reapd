@@ -22,13 +22,24 @@ import {
   deleteRepositoryByGithubId,
   findRepositoryByGithubId,
   parseEnvEncryptionKey,
+  supersedeForkPullRequestDeployments,
   upsertRepository,
   ingestPullRequestWebhook,
+  type IngestResult,
+  type SupersedeForkPrInput,
+  type SupersedeForkPrResult,
 } from '@reapd/db';
 import {
+  IssueCommentWebhookPayloadSchema,
+  parseForkPreviewApprovalCommand,
   PullRequestWebhookPayloadSchema,
   type VerifiedPrWebhook,
 } from '@reapd/types';
+import {
+  verifyForkPreviewApproval,
+  type ForkApprovalVerificationResult,
+  type VerifyForkApprovalOptions,
+} from './github/approval.js';
 import { registerDeploymentRoutes, type DeploymentRoutesDeps } from './routes/deployments.js';
 import { registerEnvVarRoutes, type EnvVarRoutesDeps } from './routes/env-vars.js';
 import {
@@ -44,6 +55,21 @@ export * from './routes/env-vars.js';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HANDLED_PR_ACTIONS = new Set(['opened', 'synchronize', 'reopened', 'closed']);
+const METRIC_WEBHOOK_EVENTS = new Set(['pull_request', 'issue_comment', 'ping']);
+const METRIC_WEBHOOK_ACTIONS = new Set(['opened', 'synchronize', 'reopened', 'closed', 'created']);
+
+export interface WebhookDeps {
+  verifyForkApproval?: (opts: VerifyForkApprovalOptions) => Promise<ForkApprovalVerificationResult>;
+  findRepoByGithubId?: (githubRepoId: number) => Promise<{ id: string; defaultTtlSec: number; installationId: number } | null>;
+  upsertRepo?: (repo: {
+    githubRepoId: number;
+    owner: string;
+    name: string;
+    installationId: number;
+  }) => Promise<{ id: string; defaultTtlSec: number; installationId: number }>;
+  ingestPrWebhook?: (payload: VerifiedPrWebhook) => Promise<IngestResult>;
+  supersedeForkPr?: (input: SupersedeForkPrInput) => Promise<SupersedeForkPrResult>;
+}
 
 export interface BuildAppOptions {
   logger?: boolean;
@@ -51,6 +77,7 @@ export interface BuildAppOptions {
   dashboardOrigins?: string[];
   publishCancel?: (deploymentId: string) => Promise<void>;
   enqueueBuildJob?: (deploymentId: string) => Promise<void>;
+  webhookDeps?: WebhookDeps;
   deploymentRoutesDeps?: DeploymentRoutesDeps;
   envVarRoutesDeps?: EnvVarRoutesDeps;
 }
@@ -94,6 +121,20 @@ export async function buildApp(opts?: BuildAppOptions): Promise<FastifyInstance>
     (async (): Promise<void> => {
       throw new Error('enqueueBuildJob is not configured on this Fastify instance');
     });
+
+  const verifyForkApproval = opts?.webhookDeps?.verifyForkApproval ?? verifyForkPreviewApproval;
+  const findRepoByGithubId =
+    opts?.webhookDeps?.findRepoByGithubId ?? ((id: number) => findRepositoryByGithubId(db, id));
+  const upsertRepo =
+    opts?.webhookDeps?.upsertRepo ??
+    ((repo: { githubRepoId: number; owner: string; name: string; installationId: number }) =>
+      upsertRepository(db, repo));
+  const ingestPrWebhook =
+    opts?.webhookDeps?.ingestPrWebhook ??
+    ((payload: VerifiedPrWebhook) => ingestPullRequestWebhook(db, payload));
+  const supersedeForkPr =
+    opts?.webhookDeps?.supersedeForkPr ??
+    ((input: SupersedeForkPrInput) => supersedeForkPullRequestDeployments(db, input));
 
   const app = Fastify({
     logger: opts?.logger ?? true,
@@ -203,9 +244,9 @@ export async function buildApp(opts?: BuildAppOptions): Promise<FastifyInstance>
     // create unbounded Prometheus time series.
     const rawActionLabel = parsedBody['action'];
     webhookRequestsTotal.inc({
-      event: eventType === 'pull_request' || eventType === 'ping' ? eventType : 'other',
+      event: METRIC_WEBHOOK_EVENTS.has(eventType) ? eventType : 'other',
       action:
-        typeof rawActionLabel === 'string' && HANDLED_PR_ACTIONS.has(rawActionLabel)
+        typeof rawActionLabel === 'string' && METRIC_WEBHOOK_ACTIONS.has(rawActionLabel)
           ? rawActionLabel
           : 'other',
     });
@@ -221,6 +262,11 @@ export async function buildApp(opts?: BuildAppOptions): Promise<FastifyInstance>
 
     if (eventType === 'pull_request') {
       const result = await handlePullRequestEvent(parsedBody, deliveryId);
+      return reply.send(result);
+    }
+
+    if (eventType === 'issue_comment') {
+      const result = await handleIssueCommentEvent(parsedBody, deliveryId);
       return reply.send(result);
     }
 
@@ -298,13 +344,60 @@ export async function buildApp(opts?: BuildAppOptions): Promise<FastifyInstance>
 
     const payload = parsed.data;
 
-    // Reject PRs originating from external or deleted forks so untrusted code never runs in BuildKit
-    // (allow `closed` events through even when head.repo is null/missing because the author deleted their fork branch)
+    // Reject automatic builds on PRs from external or deleted forks so untrusted code never
+    // runs in BuildKit without explicit SHA-pinned maintainer approval.
+    //  - `closed`: allowed through so any approved deployment is superseded/expired.
+    //  - `synchronize`: revokes prior approvals for different SHAs (superseding in-flight and
+    //    expiring LIVE deployments, publishing cancel signals for both) without enqueuing a build.
+    //  - `opened` / `reopened`: ignored immediately.
     const headRepo = payload.pull_request.head.repo;
-    if (
-      payload.action !== 'closed' &&
-      (!headRepo || headRepo.id !== payload.repository.id)
-    ) {
+    const isExternalFork = !headRepo || headRepo.id !== payload.repository.id;
+    if (isExternalFork && payload.action !== 'closed') {
+      if (payload.action === 'synchronize') {
+        const repo = await findRepoByGithubId(payload.repository.id);
+        if (!repo) {
+          webhookRejectionsTotal.inc({ reason: 'fork_rejected' });
+          return { received: true, ignored: true };
+        }
+
+        const revokeResult = await supersedeForkPr({
+          deliveryId,
+          repoId: repo.id,
+          prNumber: payload.pull_request.number,
+          commitSha: payload.pull_request.head.sha,
+          branchName: payload.pull_request.head.ref,
+        });
+
+        if (revokeResult.duplicate) {
+          webhookRejectionsTotal.inc({ reason: 'duplicate' });
+          app.log.info({ deliveryId }, 'Duplicate fork synchronize delivery — skipping');
+          return { received: true, duplicate: true };
+        }
+
+        if (revokeResult.supersededIds.length > 0) {
+          deploymentsTotal.inc({ status: 'SUPERSEDED' }, revokeResult.supersededIds.length);
+        }
+        if (revokeResult.expiredIds.length > 0) {
+          deploymentsTotal.inc({ status: 'EXPIRED' }, revokeResult.expiredIds.length);
+        }
+
+        for (const revokedId of [...revokeResult.supersededIds, ...revokeResult.expiredIds]) {
+          await publishCancel(revokedId);
+          app.log.info({ revokedId }, 'Cancel signal published for revoked fork deployment');
+        }
+
+        app.log.info(
+          {
+            prNumber: payload.pull_request.number,
+            headSha: payload.pull_request.head.sha.slice(0, 7),
+            supersededCount: revokeResult.supersededIds.length,
+            expiredCount: revokeResult.expiredIds.length,
+          },
+          '🔒 Fork PR synchronized — revoked stale deployments, enqueued nothing',
+        );
+        return { received: true, duplicate: false, ignored: true };
+      }
+
       webhookRejectionsTotal.inc({ reason: 'fork_rejected' });
       app.log.warn(
         { headRepoId: headRepo?.id ?? null, baseRepoId: payload.repository.id },
@@ -313,9 +406,9 @@ export async function buildApp(opts?: BuildAppOptions): Promise<FastifyInstance>
       return { received: true, ignored: true };
     }
 
-    let repo = await findRepositoryByGithubId(db, payload.repository.id);
+    let repo = await findRepoByGithubId(payload.repository.id);
     if (!repo && payload.installation?.id) {
-      repo = await upsertRepository(db, {
+      repo = await upsertRepo({
         githubRepoId: payload.repository.id,
         owner: payload.repository.owner.login,
         name: payload.repository.name,
@@ -352,7 +445,7 @@ export async function buildApp(opts?: BuildAppOptions): Promise<FastifyInstance>
       ttlSeconds: repo.defaultTtlSec,
     };
 
-    const result = await ingestPullRequestWebhook(db, webhook);
+    const result = await ingestPrWebhook(webhook);
 
     if (result.duplicate) {
       webhookRejectionsTotal.inc({ reason: 'duplicate' });
@@ -392,6 +485,136 @@ export async function buildApp(opts?: BuildAppOptions): Promise<FastifyInstance>
     app.log.info(
       { deploymentId: result.newDeploymentId, prNumber: payload.pull_request.number },
       '🏗️  Build job enqueued',
+    );
+
+    return { received: true, duplicate: false };
+  }
+
+  async function handleIssueCommentEvent(
+    body: Record<string, unknown>,
+    deliveryId: string,
+  ): Promise<{ received: boolean; duplicate?: boolean; ignored?: boolean }> {
+    if (body['action'] !== 'created') {
+      return { received: true, ignored: true };
+    }
+
+    const parsed = IssueCommentWebhookPayloadSchema.safeParse(body);
+    if (!parsed.success) {
+      app.log.warn({ error: parsed.error.flatten() }, 'issue_comment payload failed schema validation');
+      return { received: true, ignored: true };
+    }
+
+    const payload = parsed.data;
+    // Ignore comments on plain GitHub Issues or closed PRs
+    if (!payload.issue.pull_request || payload.issue.state !== 'open') {
+      return { received: true, ignored: true };
+    }
+
+    const approvedSha = parseForkPreviewApprovalCommand(payload.comment.body);
+    if (!approvedSha) {
+      return { received: true, ignored: true };
+    }
+
+    // Only human users (never bots/GitHub Apps) may approve fork previews
+    if (payload.comment.user.type !== 'User') {
+      webhookRejectionsTotal.inc({ reason: 'fork_approval_denied' });
+      app.log.warn(
+        { commenter: payload.comment.user.login, userType: payload.comment.user.type ?? null },
+        'Rejected fork preview approval from non-User account',
+      );
+      return { received: true, ignored: true };
+    }
+
+    let repo = await findRepoByGithubId(payload.repository.id);
+    if (!repo && payload.installation?.id) {
+      repo = await upsertRepo({
+        githubRepoId: payload.repository.id,
+        owner: payload.repository.owner.login,
+        name: payload.repository.name,
+        installationId: payload.installation.id,
+      });
+    }
+
+    if (!repo) {
+      webhookRejectionsTotal.inc({ reason: 'fork_approval_denied' });
+      app.log.warn(
+        { githubRepoId: payload.repository.id },
+        'issue_comment approval for unknown repository without installation ID — ignoring',
+      );
+      return { received: true, ignored: true };
+    }
+
+    const installationId = payload.installation?.id ?? repo.installationId;
+    const verification = await verifyForkApproval({
+      installationId,
+      owner: payload.repository.owner.login,
+      repo: payload.repository.name,
+      baseRepoId: payload.repository.id,
+      prNumber: payload.issue.number,
+      username: payload.comment.user.login,
+      approvedSha,
+    });
+
+    if (!verification.approved) {
+      const metricReason =
+        verification.reason === 'sha_mismatch' ? 'fork_sha_mismatch' : 'fork_approval_denied';
+      webhookRejectionsTotal.inc({ reason: metricReason });
+      app.log.warn(
+        {
+          prNumber: payload.issue.number,
+          commenter: payload.comment.user.login,
+          reason: verification.reason,
+          detail: verification.detail,
+        },
+        'Fork preview approval rejected',
+      );
+      return { received: true, ignored: true };
+    }
+
+    const webhook: VerifiedPrWebhook = {
+      deliveryId,
+      eventType: 'issue_comment',
+      action: 'approved',
+      prNumber: payload.issue.number,
+      prTitle: verification.prTitle,
+      commitSha: verification.headSha,
+      branchName: verification.branchName,
+      authorLogin: verification.authorLogin,
+      repoId: repo.id,
+      installationId,
+      ttlSeconds: repo.defaultTtlSec,
+      isFork: true,
+    };
+
+    const result = await ingestPrWebhook(webhook);
+
+    if (result.duplicate) {
+      webhookRejectionsTotal.inc({ reason: 'duplicate' });
+      app.log.info({ deliveryId }, 'Duplicate fork approval delivery — skipping');
+      return { received: true, duplicate: true };
+    }
+
+    if (result.supersededIds.length > 0) {
+      deploymentsTotal.inc({ status: 'SUPERSEDED' }, result.supersededIds.length);
+      for (const supersededId of result.supersededIds) {
+        await publishCancel(supersededId);
+        app.log.info({ supersededId }, 'Cancel signal published');
+      }
+    }
+
+    if (!result.newDeploymentId) {
+      throw new Error('Expected newDeploymentId for approved fork preview comment');
+    }
+
+    await enqueueBuildJob(result.newDeploymentId);
+    app.log.info(
+      {
+        deploymentId: result.newDeploymentId,
+        prNumber: payload.issue.number,
+        commitSha: verification.headSha.slice(0, 7),
+        approvedBy: payload.comment.user.login,
+      },
+      '🏗️  Approved fork preview build job enqueued',
     );
 
     return { received: true, duplicate: false };

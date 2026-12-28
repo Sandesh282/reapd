@@ -84,6 +84,7 @@ export const deployments = pgTable(
     commitSha:      char('commit_sha', { length: 40 }).notNull(),
     generation:     integer('generation').notNull(),
     subdomain:      varchar('subdomain', { length: 120 }).notNull(),
+    isFork:         boolean('is_fork').notNull().default(false),
     status:         deploymentStatusEnum('status').notNull().default('QUEUED'),
     containerId:    varchar('container_id', { length: 64 }),
     imageTag:       varchar('image_tag', { length: 128 }),

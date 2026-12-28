@@ -35,20 +35,25 @@ jobs:
           REQUIRED_TESTS=(
             "packages/types/src/schemas/reapd-config.test.ts"
             "packages/types/src/schemas/env-vars.test.ts"
+            "packages/types/src/schemas/webhook.test.ts"
             "packages/docker-client/src/client.test.ts"
             "packages/docker-client/src/log-demux.test.ts"
             "packages/db/src/crypto/env-crypto.test.ts"
             "packages/db/src/repositories/deployments.test.ts"
             "packages/db/src/repositories/env-vars.test.ts"
             "apps/worker/src/builder/git-clone.test.ts"
+            "apps/worker/src/builder/image-builder.test.ts"
             "apps/worker/src/builder/reapd-config.test.ts"
+            "apps/worker/src/builder/run-process.test.ts"
             "apps/worker/src/isolation-gate.test.ts"
+            "apps/worker/src/jobs/build.test.ts"
             "apps/worker/src/logs/log-sink.test.ts"
             "apps/worker/src/reconciler/reconciler.test.ts"
             "apps/worker/src/smoke/smoke-runner.test.ts"
             "apps/worker/src/github/pr-comment.test.ts"
             "apps/api/src/routes/deployments.test.ts"
             "apps/api/src/routes/env-vars.test.ts"
+            "apps/api/src/routes/fork-approval.test.ts"
           )
           for f in "${REQUIRED_TESTS[@]}"; do
             if [[ ! -f "$f" ]]; then

@@ -128,6 +128,11 @@ if [[ "$(docker exec reapd-postgres psql -U reapd -d reapd -tAqc "SELECT to_regc
   docker exec -i reapd-postgres psql -v ON_ERROR_STOP=1 -U reapd -d reapd < "$ROOT/packages/db/src/migrations/0002_repository_env_vars.sql"
 fi
 
+if [[ "$(docker exec reapd-postgres psql -U reapd -d reapd -tAqc "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'deployments' AND column_name = 'is_fork';")" != "is_fork" ]]; then
+  echo "🗄️  [prod-up] Applying PostgreSQL migration 0003_deployment_is_fork.sql..."
+  docker exec -i reapd-postgres psql -v ON_ERROR_STOP=1 -U reapd -d reapd < "$ROOT/packages/db/src/migrations/0003_deployment_is_fork.sql"
+fi
+
 echo "🔒 [prod-up] Applying and verifying host network isolation..."
 bash "$ROOT/infra/scripts/apply-network-isolation.sh" --apply
 bash "$ROOT/infra/scripts/apply-network-isolation.sh" --check

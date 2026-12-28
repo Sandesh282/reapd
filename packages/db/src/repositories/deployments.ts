@@ -173,6 +173,7 @@ export interface DeploymentWithRepo {
   commitSha: string;
   generation: number;
   subdomain: string;
+  isFork: boolean;
   previewUrl: string;
   status: DeploymentStatus;
   prNumber: number;
@@ -197,6 +198,7 @@ export async function getDeploymentWithRepo(
     commit_sha: string;
     generation: number;
     subdomain: string;
+    is_fork: boolean;
     status: DeploymentStatus;
     pr_number: number;
     branch_name: string;
@@ -210,6 +212,7 @@ export async function getDeploymentWithRepo(
       d.commit_sha,
       d.generation,
       d.subdomain,
+      d.is_fork,
       d.status,
       pr.pr_number,
       pr.branch_name,
@@ -234,6 +237,7 @@ export async function getDeploymentWithRepo(
     commitSha: row.commit_sha.trim(),
     generation: row.generation,
     subdomain: row.subdomain,
+    isFork: Boolean(row.is_fork),
     previewUrl: `https://${row.subdomain}.preview.localhost`,
     status: row.status,
     prNumber: row.pr_number,

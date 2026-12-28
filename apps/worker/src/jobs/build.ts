@@ -101,6 +101,40 @@ export function createSanitizedBuildError(
   return { reason, error };
 }
 
+export interface BuildIsolationPolicy {
+  loadRepoEnvVars: boolean;
+  requireIsolatedBuildkit: boolean;
+  cacheNamespace: string;
+  fetchRef?: string;
+}
+
+/**
+ * Computes build-time isolation settings for a deployment.
+ * External fork PR builds never receive repository env vars, always require an isolated
+ * BuildKit daemon (`REAPD_BUILDKIT_HOST`), fetch via `refs/pull/<n>/head`, and use a
+ * per-PR BuildKit cache namespace so a fork cannot poison the shared repository cache.
+ */
+export function resolveBuildIsolationPolicy(params: {
+  owner: string;
+  name: string;
+  prNumber: number;
+  isFork: boolean;
+}): BuildIsolationPolicy {
+  if (params.isFork) {
+    return {
+      loadRepoEnvVars: false,
+      requireIsolatedBuildkit: true,
+      cacheNamespace: `${params.owner}/${params.name}/pr-${params.prNumber}`,
+      fetchRef: `refs/pull/${params.prNumber}/head`,
+    };
+  }
+  return {
+    loadRepoEnvVars: true,
+    requireIsolatedBuildkit: false,
+    cacheNamespace: `${params.owner}/${params.name}`,
+  };
+}
+
 function toBuildLogEndStatus(status: DeploymentStatus): BuildLogEndStatus {
   if (status === 'LIVE' || status === 'SUPERSEDED') return status;
   return 'FAILED';
@@ -241,10 +275,19 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
     // Defense-in-depth: fail closed if a job was already in flight when host firewall isolation dropped.
     assertIsolationVerified();
 
-    const repoEnvVars = await getDecryptedRepositoryEnvVars(db, {
-      repoId: deployment.repoId,
-      resolveEncryptionKey: () => parseEnvEncryptionKey(process.env['REAPD_ENV_ENCRYPTION_KEY']),
+    const buildPolicy = resolveBuildIsolationPolicy({
+      owner,
+      name,
+      prNumber: deployment.prNumber,
+      isFork: deployment.isFork,
     });
+
+    const repoEnvVars = buildPolicy.loadRepoEnvVars
+      ? await getDecryptedRepositoryEnvVars(db, {
+          repoId: deployment.repoId,
+          resolveEncryptionKey: () => parseEnvEncryptionKey(process.env['REAPD_ENV_ENCRYPTION_KEY']),
+        })
+      : [];
     secretValues = normalizeDynamicSecrets(repoEnvVars.map((v) => v.value));
     if (secretValues.length > 0) {
       sink.addSecrets(secretValues);
@@ -268,7 +311,13 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
       REAPD_PREVIEW_URL: basePreviewUrl,
     });
 
-    if (repoEnvVars.length > 0) {
+    if (deployment.isFork) {
+      sink.write(
+        'system',
+        'stdout',
+        `[reapd] Fork PR #${deployment.prNumber} build: repository env vars withheld; using isolated cache namespace (${buildPolicy.cacheNamespace})`,
+      );
+    } else if (repoEnvVars.length > 0) {
       const buildArgCount = Object.keys(buildArgs).length;
       sink.write(
         'system',
@@ -289,6 +338,7 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
     const cloned = await cloneRepoAtSha({
       repoUrl,
       commitSha,
+      ...(buildPolicy.fetchRef ? { fetchRef: buildPolicy.fetchRef } : {}),
       deploymentId,
       ...(authToken ? { authToken } : {}),
       signal: ac.signal,
@@ -331,7 +381,8 @@ export async function buildJobHandler(job: Job<BuildJobPayload>): Promise<void> 
           ...(effectiveSubpath ? { subpath: effectiveSubpath } : {}),
           ...(effectiveDockerfile ? { dockerfile: effectiveDockerfile } : {}),
           buildTimeoutMs: repoConfig.buildTimeoutMs,
-          cacheNamespace: `${owner}/${name}`,
+          cacheNamespace: buildPolicy.cacheNamespace,
+          requireIsolatedBuildkit: buildPolicy.requireIsolatedBuildkit,
           ...(Object.keys(buildArgs).length > 0 ? { buildArgs } : {}),
           ...(secretValues.length > 0 ? { secretValues } : {}),
           imageTag,

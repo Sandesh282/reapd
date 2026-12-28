@@ -80,6 +80,7 @@ services:
       # Initializes schema automatically when postgres_data is empty on first production boot
       - ../packages/db/src/migrations/0001_initial_schema.sql:/docker-entrypoint-initdb.d/0001_initial_schema.sql:ro
       - ../packages/db/src/migrations/0002_repository_env_vars.sql:/docker-entrypoint-initdb.d/0002_repository_env_vars.sql:ro
+      - ../packages/db/src/migrations/0003_deployment_is_fork.sql:/docker-entrypoint-initdb.d/0003_deployment_is_fork.sql:ro
     networks:
       - control-internal
     healthcheck:
@@ -171,10 +172,14 @@ services:
       GITHUB_APP_ID: ${GITHUB_APP_ID:-}
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
       GITHUB_PRIVATE_KEY: ${GITHUB_PRIVATE_KEY:-}
+      # Populated only when GITHUB_PRIVATE_KEY_PATH is set on the host (must be an absolute path readable by uid 1000)
+      GITHUB_PRIVATE_KEY_PATH: ${GITHUB_PRIVATE_KEY_PATH:+/run/secrets/github-app.pem}
       REAPD_ENV_ENCRYPTION_KEY: ${REAPD_ENV_ENCRYPTION_KEY:-}
       REAPD_ADMIN_TOKEN: ${REAPD_ADMIN_TOKEN:-}
       # Comma-separated CORS allowlist for the dashboard origin(s)
       REAPD_DASHBOARD_ORIGIN: ${REAPD_DASHBOARD_ORIGIN:-http://localhost:3000,http://127.0.0.1:3000}
+    volumes:
+      - ${GITHUB_PRIVATE_KEY_PATH:-/dev/null}:/run/secrets/github-app.pem:ro
     ports:
       - "127.0.0.1:3001:3001"
     depends_on:
