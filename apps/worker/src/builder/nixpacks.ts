@@ -25,7 +25,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, sep } from 'node:path';
+import { isAbsolute, join, relative, sep } from 'node:path';
 import { AbortError } from '@reapd/docker-client';
 import { isReservedEnvVarKey } from '@reapd/types';
 import { runProcess, type LogHandler } from './run-process.js';
@@ -70,13 +70,23 @@ export function buildMinimalNixpacksEnv(
   };
 }
 
+function isUnsafeStaticAssetKey(key: string): boolean {
+  if (key.length === 0 || key.trim().length === 0) return true;
+  if (key.includes('\0') || key.includes('\\') || key.includes('..')) return true;
+  if (key.startsWith('/') || isAbsolute(key)) return true;
+  return key.split('/').some((seg) => seg === '' || seg === '.' || seg === '..');
+}
+
 /**
- * Parses `nixpacks plan` JSON and extracts non-reserved build-arg defaults
- * (such as `CGO_ENABLED=0`, `NPM_CONFIG_PRODUCTION=false`, `PYTHONUNBUFFERED=1`).
+ * Parses `nixpacks plan` JSON, rejects any unsafe `staticAssets` keys before `nixpacks build --out`
+ * writes files, and extracts non-reserved build-arg defaults (such as `CGO_ENABLED=0`,
+ * `NPM_CONFIG_PRODUCTION=false`, `PYTHONUNBUFFERED=1`).
  *
- * Fails closed if a hostile `nixpacks.toml` emits a reserved or malformed variable key
- * (e.g. `BUILDKIT_SYNTAX`, `DOCKER_HOST`, `REAPD_*`, `LD_PRELOAD`). `PORT` is omitted
- * because reapd supplies the authoritative `PORT` from `reapd.json` / CLI config.
+ * Fails closed if a hostile `nixpacks.toml` emits:
+ * - an empty, absolute, `..`, `\`, or NUL `staticAssets` key (`nixpacks v1.41.0` does not
+ *   sanitize `staticAssets` paths when writing `<out>/.nixpacks/assets/<key>`); or
+ * - a reserved or malformed variable key (e.g. `BUILDKIT_SYNTAX`, `DOCKER_HOST`, `REAPD_*`,
+ *   `LD_PRELOAD`). `PORT` is omitted because reapd supplies the authoritative `PORT`.
  */
 export function extractSafePlanBuildArgs(planJson: string): Record<string, string> {
   let parsed: unknown;
@@ -89,6 +99,25 @@ export function extractSafePlanBuildArgs(planJson: string): Record<string, strin
 
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new Error('Nixpacks plan output must be a JSON object');
+  }
+
+  const rawStaticAssets = (parsed as { staticAssets?: unknown }).staticAssets;
+  if (rawStaticAssets !== undefined && rawStaticAssets !== null) {
+    if (typeof rawStaticAssets !== 'object' || Array.isArray(rawStaticAssets)) {
+      throw new Error('Nixpacks plan "staticAssets" field must be an object');
+    }
+    for (const [assetKey, assetVal] of Object.entries(rawStaticAssets as Record<string, unknown>)) {
+      if (typeof assetVal !== 'string') {
+        throw new Error(
+          `Nixpacks plan staticAssets entry ${JSON.stringify(assetKey)} must have a string value`,
+        );
+      }
+      if (isUnsafeStaticAssetKey(assetKey)) {
+        throw new Error(
+          `Nixpacks plan emitted unsafe staticAssets key ${JSON.stringify(assetKey)}`,
+        );
+      }
+    }
   }
 
   const rawVariables = (parsed as { variables?: unknown }).variables;
@@ -188,6 +217,57 @@ function isStrictlyInside(candidate: string, root: string): boolean {
   return candidate.startsWith(`${root}${sep}`);
 }
 
+/**
+ * Recursively scans the repository working tree before ANY `nixpacks` invocation and fails
+ * closed if any symlink is dangling/unresolvable or resolves outside `resolvedRepoRoot`.
+ * Because `nixpacks` runs unsandboxed in the worker's mount/PID namespace, an unchecked
+ * committed symlink (e.g. `Procfile -> /run/secrets/github-app.pem` or `/proc/1/environ`)
+ * could otherwise be read by `nixpacks` and echoed into the generated plan or Dockerfile.
+ */
+export async function assertNoUnsafeRepoSymlinks(
+  currentDir: string,
+  resolvedRepoRoot: string,
+): Promise<void> {
+  const entries = await readdir(currentDir);
+  for (const name of entries) {
+    const entryPath = join(currentDir, name);
+    const relPath = relative(resolvedRepoRoot, entryPath) || name;
+    const st = await lstat(entryPath);
+
+    if (st.isSymbolicLink()) {
+      let resolvedTarget: string;
+      try {
+        resolvedTarget = await realpath(entryPath);
+      } catch {
+        throw new Error(
+          `Refusing Nixpacks autobuild: repository contains dangling or unresolvable symlink "${relPath}"`,
+        );
+      }
+      if (
+        resolvedTarget !== resolvedRepoRoot &&
+        !isStrictlyInside(resolvedTarget, resolvedRepoRoot)
+      ) {
+        throw new Error(
+          `Refusing Nixpacks autobuild: symlink "${relPath}" resolves outside repository root`,
+        );
+      }
+      continue;
+    }
+
+    if (currentDir === resolvedRepoRoot && name === '.git') {
+      continue;
+    }
+
+    if (st.isDirectory()) {
+      await assertNoUnsafeRepoSymlinks(entryPath, resolvedRepoRoot);
+    } else if (!st.isFile()) {
+      throw new Error(
+        `Refusing Nixpacks autobuild: unsupported special file "${relPath}"`,
+      );
+    }
+  }
+}
+
 async function copyRegularTreeNoSymlinks(
   srcDir: string,
   destDir: string,
@@ -249,18 +329,23 @@ export async function stageNixpacksDirSafely(opts: {
 
   const resolvedSrcRoot = await realpath(opts.srcNixpacksDir);
   await mkdir(destDir);
-  await copyRegularTreeNoSymlinks(resolvedSrcRoot, destDir, resolvedSrcRoot);
+  try {
+    await copyRegularTreeNoSymlinks(resolvedSrcRoot, destDir, resolvedSrcRoot);
 
-  const dockerfilePath = join(destDir, 'Dockerfile');
-  const dfLstat = await lstat(dockerfilePath);
-  if (dfLstat.isSymbolicLink() || !dfLstat.isFile()) {
-    throw new Error('Generated Nixpacks Dockerfile is not a regular file');
+    const dockerfilePath = join(destDir, 'Dockerfile');
+    const dfLstat = await lstat(dockerfilePath);
+    if (dfLstat.isSymbolicLink() || !dfLstat.isFile()) {
+      throw new Error('Generated Nixpacks Dockerfile is not a regular file');
+    }
+    const resolvedDockerfile = await realpath(dockerfilePath);
+    if (!isStrictlyInside(resolvedDockerfile, opts.resolvedRepoRoot)) {
+      throw new Error('Generated Nixpacks Dockerfile resolves outside repository context directory');
+    }
+    return resolvedDockerfile;
+  } catch (err) {
+    await rm(destDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
   }
-  const resolvedDockerfile = await realpath(dockerfilePath);
-  if (!isStrictlyInside(resolvedDockerfile, opts.resolvedRepoRoot)) {
-    throw new Error('Generated Nixpacks Dockerfile resolves outside repository context directory');
-  }
-  return resolvedDockerfile;
 }
 
 export interface GenerateNixpacksOptions {
@@ -293,6 +378,17 @@ export async function generateNixpacksBuild(
   if (opts.signal.aborted) {
     throw new AbortError('Nixpacks generation aborted before start');
   }
+
+  if (
+    opts.targetDir !== opts.resolvedRepoRoot &&
+    !isStrictlyInside(opts.targetDir, opts.resolvedRepoRoot)
+  ) {
+    throw new Error('Invalid targetDir: resolves outside repository context directory');
+  }
+
+  // Must run BEFORE any nixpacks subprocess call so Nixpacks never follows dangling or
+  // external symlinks inside the worker container's filesystem.
+  await assertNoUnsafeRepoSymlinks(opts.resolvedRepoRoot, opts.resolvedRepoRoot);
 
   const nixpacksBin =
     opts.nixpacksBin ?? process.env['REAPD_NIXPACKS_BIN']?.trim() ?? 'nixpacks';

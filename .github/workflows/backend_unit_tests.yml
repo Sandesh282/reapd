@@ -43,6 +43,7 @@ jobs:
             "packages/db/src/repositories/env-vars.test.ts"
             "apps/worker/src/builder/git-clone.test.ts"
             "apps/worker/src/builder/image-builder.test.ts"
+            "apps/worker/src/builder/nixpacks.test.ts"
             "apps/worker/src/builder/reapd-config.test.ts"
             "apps/worker/src/builder/run-process.test.ts"
             "apps/worker/src/isolation-gate.test.ts"
@@ -103,6 +104,17 @@ jobs:
 
       - name: Set up Node & dependencies
         uses: ./.github/actions/setup-node-and-deps
+
+      - name: Install pinned checksum-verified Nixpacks v1.41.0 for real-binary security tests
+        run: |
+          NIXPACKS_VERSION="v1.41.0"
+          NIXPACKS_SHA256="0f55de7874507b9cf7502113120bd96f2ab6979f78d10eaf2eb2ade9207b3af6"
+          curl -fsSL "https://github.com/railwayapp/nixpacks/releases/download/${NIXPACKS_VERSION}/nixpacks-${NIXPACKS_VERSION}-x86_64-unknown-linux-musl.tar.gz" -o /tmp/nixpacks.tar.gz
+          echo "${NIXPACKS_SHA256}  /tmp/nixpacks.tar.gz" | sha256sum -c -
+          sudo tar -xzf /tmp/nixpacks.tar.gz -C /usr/local/bin nixpacks
+          sudo chmod 0755 /usr/local/bin/nixpacks
+          rm -f /tmp/nixpacks.tar.gz
+          nixpacks --version
 
       - name: Run @reapd/worker unit tests
         run: npm run test --workspace @reapd/worker

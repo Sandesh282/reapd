@@ -674,6 +674,7 @@ void test('autobuild generates via minimal-env Nixpacks, builds on isolated Buil
     await buildDockerImage({
       contextDir: repoDir,
       enableAutobuild: true,
+      nixpacksBin: 'nixpacks',
       port: 4321,
       cacheNamespace: 'owner/auto-app',
       buildArgs: { NEXT_PUBLIC_API: 'https://api.example.com' },
@@ -761,6 +762,7 @@ void test('repo-controlled Nixpacks plan variables never enter docker CLI env an
     await buildDockerImage({
       contextDir: repoDir,
       enableAutobuild: true,
+      nixpacksBin: 'nixpacks',
       port: 4567,
       buildArgs: { SHARED_KEY: 'operator-secret-value' },
       imageTag: 'reapd-pr-506:g1-abcdef0',

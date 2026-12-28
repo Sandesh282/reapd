@@ -21,7 +21,8 @@ import {
   patchGeneratedNixpacksDockerfile,
   stageNixpacksDirSafely,
 } from './nixpacks.js';
-import type { RunProcessOptions } from './run-process.js';
+import { execFileSync } from 'node:child_process';
+import { runProcess, type RunProcessOptions } from './run-process.js';
 
 void test('parseEnableAutobuild defaults to false and fails closed on invalid operator values', () => {
   const prev = process.env['REAPD_ENABLE_AUTOBUILD'];
@@ -244,5 +245,186 @@ void test('all 6 autobuild fixtures exist without a committed Dockerfile', async
       () => access(join(dir, 'Dockerfile')),
       `Fixture ${fw} must not commit a Dockerfile`,
     );
+  }
+});
+
+function resolveRealNixpacksBinForTest(): string | null {
+  const configured = process.env['REAPD_NIXPACKS_BIN']?.trim();
+  const candidates = [...(configured ? [configured] : []), 'nixpacks', '/tmp/reapd-np-bin/nixpacks'];
+  for (const bin of candidates) {
+    try {
+      execFileSync(bin, ['--version'], { stdio: 'ignore' });
+      return bin;
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
+}
+
+void test('stageNixpacksDirSafely removes partially created .nixpacks directory when staging fails partway', async () => {
+  const work = await mkdtemp(join(tmpdir(), 'reapd-nixpacks-partial-'));
+  try {
+    const repo = join(work, 'repo');
+    const src = join(work, 'out', '.nixpacks');
+    await mkdir(repo, { recursive: true });
+    await mkdir(src, { recursive: true });
+    // Copy first regular file, then fail because Dockerfile is missing (and/or later symlink)
+    await writeFile(join(src, 'aaa-first.nix'), '{ }\n');
+    const resolvedRepo = await realpath(repo);
+
+    await assert.rejects(
+      () =>
+        stageNixpacksDirSafely({
+          srcNixpacksDir: src,
+          targetDir: resolvedRepo,
+          resolvedRepoRoot: resolvedRepo,
+        }),
+      /ENOENT|Dockerfile/,
+    );
+
+    // Partial `<repo>/.nixpacks` MUST have been cleaned up
+    await assert.rejects(
+      () => access(join(resolvedRepo, '.nixpacks')),
+      'Expected partial .nixpacks directory to be removed on staging failure',
+    );
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
+});
+
+void test('real nixpacks binary: rejects Procfile symlink outside repo and dangling symlinks BEFORE invoking nixpacks', async (t) => {
+  const bin = resolveRealNixpacksBinForTest();
+  if (!bin) {
+    if (process.env['CI'] === 'true') {
+      assert.fail('Real nixpacks binary must be installed in CI');
+    }
+    t.skip('nixpacks binary not installed locally');
+    return;
+  }
+
+  const work = await mkdtemp(join(tmpdir(), 'reapd-real-np-symlink-'));
+  try {
+    const outsideSecret = join(work, 'worker-secret.txt');
+    await writeFile(outsideSecret, 'web: EXFILTRATED_WORKER_SECRET_VALUE\n');
+
+    const repo = join(work, 'repo');
+    await mkdir(repo, { recursive: true });
+    await writeFile(join(repo, 'package.json'), '{"name":"sym","scripts":{"start":"node a.js"}}\n');
+    await symlink(outsideSecret, join(repo, 'Procfile'));
+    const resolvedRepo = await realpath(repo);
+
+    let nixpacksCalls = 0;
+    await assert.rejects(
+      () =>
+        generateNixpacksBuild({
+          targetDir: resolvedRepo,
+          resolvedRepoRoot: resolvedRepo,
+          port: 3000,
+          signal: new AbortController().signal,
+          nixpacksBin: bin,
+          runProcessImpl: async (opts) => {
+            nixpacksCalls += 1;
+            return runProcess(opts);
+          },
+        }),
+      /symlink/i,
+    );
+    assert.equal(nixpacksCalls, 0, 'Must fail on external Procfile symlink before invoking nixpacks');
+
+    // Replace with a dangling symlink inside repo -> must also fail before invoking nixpacks
+    await rm(join(repo, 'Procfile'), { force: true });
+    await symlink(join(resolvedRepo, 'does-not-exist.txt'), join(repo, 'dangling-link'));
+
+    await assert.rejects(
+      () =>
+        generateNixpacksBuild({
+          targetDir: resolvedRepo,
+          resolvedRepoRoot: resolvedRepo,
+          port: 3000,
+          signal: new AbortController().signal,
+          nixpacksBin: bin,
+          runProcessImpl: async (opts) => {
+            nixpacksCalls += 1;
+            return runProcess(opts);
+          },
+        }),
+      /dangling|unresolvable|symlink/i,
+    );
+    assert.equal(nixpacksCalls, 0, 'Must fail on dangling symlink before invoking nixpacks');
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
+});
+
+void test('extractSafePlanBuildArgs rejects empty, absolute, "..", "\\\\", and NUL staticAssets keys', () => {
+  for (const badKey of ['', '   ', '/etc/passwd', '../../escaped.txt', 'a/../b', '..', 'sub\\evil.txt', 'bad\0key']) {
+    assert.throws(
+      () =>
+        extractSafePlanBuildArgs(
+          JSON.stringify({
+            variables: { CI: 'true' },
+            staticAssets: { [badKey]: 'content' },
+          }),
+        ),
+      /staticAssets/i,
+      `Expected staticAssets key ${JSON.stringify(badKey)} to be rejected`,
+    );
+  }
+
+  // Safe relative staticAssets keys remain permitted
+  const ok = extractSafePlanBuildArgs(
+    JSON.stringify({
+      variables: { CI: 'true' },
+      staticAssets: { Caddyfile: ':3000', 'conf/nginx.conf': 'events {}' },
+    }),
+  );
+  assert.deepEqual(ok, { CI: 'true' });
+});
+
+void test('real nixpacks binary: rejects staticAssets traversal key after plan and before build --out', async (t) => {
+  const bin = resolveRealNixpacksBinForTest();
+  if (!bin) {
+    if (process.env['CI'] === 'true') {
+      assert.fail('Real nixpacks binary must be installed in CI');
+    }
+    t.skip('nixpacks binary not installed locally');
+    return;
+  }
+
+  const work = await mkdtemp(join(tmpdir(), 'reapd-real-np-assets-'));
+  try {
+    const repo = join(work, 'repo');
+    await mkdir(repo, { recursive: true });
+    await writeFile(join(repo, 'package.json'), '{"name":"assets","scripts":{"start":"node a.js"}}\n');
+    await writeFile(
+      join(repo, 'nixpacks.toml'),
+      '[staticAssets]\n"../../escaped_from_real_nixpacks.txt" = "traversal"\n',
+    );
+    const resolvedRepo = await realpath(repo);
+
+    const subcommands: string[] = [];
+    await assert.rejects(
+      () =>
+        generateNixpacksBuild({
+          targetDir: resolvedRepo,
+          resolvedRepoRoot: resolvedRepo,
+          port: 3000,
+          signal: new AbortController().signal,
+          nixpacksBin: bin,
+          runProcessImpl: async (opts) => {
+            subcommands.push(opts.args[0] ?? '');
+            return runProcess(opts);
+          },
+        }),
+      /staticAssets/i,
+    );
+    assert.deepEqual(
+      subcommands,
+      ['plan'],
+      'Expected nixpacks plan to run and nixpacks build --out to be blocked on traversal staticAssets',
+    );
+  } finally {
+    await rm(work, { recursive: true, force: true });
   }
 });

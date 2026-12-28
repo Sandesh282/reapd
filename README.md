@@ -286,6 +286,7 @@ Target repositories can optionally commit a `reapd.json` at the repository root 
 
 When `REAPD_ENABLE_AUTOBUILD=true` is set (default `false`; any value other than `true`/`false`/`1`/`0` fails closed at worker startup), reapd can generate a Dockerfile with pinned, checksum-verified **Nixpacks `v1.41.0`** (`apps/worker/Dockerfile`) for standard web repositories that do not commit a `Dockerfile`:
 
+- **Trust boundary:** Enable `REAPD_ENABLE_AUTOBUILD=true` **only** if everyone who can open a same-repo PR is trusted, because the Nixpacks generator CLI itself runs unsandboxed inside the `reapd-worker` process/container (whereas generated `Dockerfile` `RUN` steps execute inside isolated rootless `reapd-buildkit`).
 - **Strict precedence:**
   1. Explicit `dockerfile` in `reapd.json` (or CLI `--dockerfile`) — fails closed if missing; never falls back.
   2. `<context>/Dockerfile` — used when present; never invokes Nixpacks.
