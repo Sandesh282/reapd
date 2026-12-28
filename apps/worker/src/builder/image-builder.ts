@@ -116,6 +116,16 @@ export function buildDockerArgs(opts: {
   buildNetwork: BuildNetworkMode;
   dockerfilePath: string;
   cacheNamespace?: string;
+  /**
+   * Non-secret build args passed directly on argv as `--build-arg KEY=VALUE`
+   * (used for repo-controlled Nixpacks plan variables and autobuild `PORT` so they
+   * never enter the `docker` CLI's own OS process environment).
+   */
+  inlineBuildArgs?: Readonly<Record<string, string>>;
+  /**
+   * Operator-configured build-arg keys passed on argv as `--build-arg KEY` (without `=VALUE`),
+   * with their secret-capable values supplied via the `docker` subprocess environment.
+   */
   buildArgKeys?: readonly string[];
   imageTag: string;
   deploymentId: string;
@@ -137,6 +147,17 @@ export function buildDockerArgs(opts: {
     ? ['--build-arg', `BUILDKIT_SYNTAX=${PINNED_BUILDKIT_SYNTAX}`]
     : [];
 
+  const inlineBuildArgFlags: string[] = [];
+  for (const [key, val] of Object.entries(opts.inlineBuildArgs ?? {})) {
+    if (!BUILD_ARG_KEY_REGEX.test(key) || isReservedEnvVarKey(key)) {
+      throw new Error(`Invalid or reserved inline build argument key "${key}"`);
+    }
+    if (val.includes('\0')) {
+      throw new Error(`Inline build argument "${key}" contains a NUL byte`);
+    }
+    inlineBuildArgFlags.push('--build-arg', `${key}=${val}`);
+  }
+
   const userBuildArgFlags: string[] = [];
   for (const key of opts.buildArgKeys ?? []) {
     userBuildArgFlags.push('--build-arg', key);
@@ -149,6 +170,7 @@ export function buildDockerArgs(opts: {
     opts.dockerfilePath,
     ...syntaxArgs,
     ...cacheNsArgs,
+    ...inlineBuildArgFlags,
     ...userBuildArgFlags,
     '--tag',
     opts.imageTag,
@@ -523,7 +545,7 @@ export async function buildDockerImage(
   let targetDir: string;
   let dockerfilePath: string;
   let generatedAutobuild: GeneratedNixpacksBuild | null = null;
-  const effectiveBuildArgEnv: Record<string, string> = { ...userBuildArgEnv };
+  const inlineBuildArgs: Record<string, string> = {};
 
   try {
     const resolved = await resolveBuildTargets({
@@ -573,17 +595,22 @@ export async function buildDockerImage(
     targetDir = resolveErr.targetDir;
     dockerfilePath = generatedAutobuild.dockerfilePath;
 
-    // Layer order: Nixpacks plan defaults < operator repo buildArgs < authoritative PORT
+    // Repo-controlled Nixpacks plan variables NEVER enter `docker`'s OS process env
+    // (where HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / SSL_CERT_FILE / XDG_CONFIG_HOME could
+    // affect the docker CLI itself on control-internal). Pass them on argv as
+    // `--build-arg KEY=VALUE`, yielding to operator `buildArgs` and `PORT`.
     for (const [k, v] of Object.entries(generatedAutobuild.planBuildArgs)) {
-      if (!(k in effectiveBuildArgEnv)) {
-        effectiveBuildArgEnv[k] = v;
+      if (!(k in userBuildArgEnv) && k !== 'PORT') {
+        inlineBuildArgs[k] = v;
       }
     }
-    effectiveBuildArgEnv['PORT'] = String(effectivePort);
+    if (!('PORT' in userBuildArgEnv)) {
+      inlineBuildArgs['PORT'] = String(effectivePort);
+    }
   }
 
   try {
-    const buildArgKeys = Object.keys(effectiveBuildArgEnv);
+    const hasInlineBuildArgs = Object.keys(inlineBuildArgs).length > 0;
     const timeoutMs = opts.buildTimeoutMs ?? DEFAULT_BUILD_TIMEOUT_MS;
     const buildTimeout = AbortSignal.timeout(timeoutMs);
     const combined = AbortSignal.any([opts.signal, buildTimeout]);
@@ -602,7 +629,8 @@ export async function buildDockerImage(
       buildNetwork,
       dockerfilePath,
       ...(opts.cacheNamespace ? { cacheNamespace: opts.cacheNamespace } : {}),
-      ...(buildArgKeys.length > 0 ? { buildArgKeys } : {}),
+      ...(hasInlineBuildArgs ? { inlineBuildArgs } : {}),
+      ...(userBuildArgKeys.length > 0 ? { buildArgKeys: userBuildArgKeys } : {}),
       imageTag: opts.imageTag,
       deploymentId: opts.deploymentId,
       ...(opts.subdomain ? { subdomain: opts.subdomain } : {}),
@@ -614,7 +642,7 @@ export async function buildDockerImage(
       args,
       cwd: targetDir,
       env: {
-        ...effectiveBuildArgEnv,
+        ...userBuildArgEnv,
         DOCKER_BUILDKIT: '1',
         DOCKER_HOST: dockerHost,
       },

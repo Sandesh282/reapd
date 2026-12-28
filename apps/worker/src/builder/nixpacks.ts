@@ -107,6 +107,11 @@ export function extractSafePlanBuildArgs(planJson: string): Record<string, strin
         `Nixpacks plan emitted invalid or reserved build variable "${key}"`,
       );
     }
+    if (val.includes('\0')) {
+      throw new Error(
+        `Nixpacks plan variable "${key}" contains a NUL byte`,
+      );
+    }
     if (key === 'PORT') continue;
     safe[key] = val;
   }
