@@ -219,6 +219,7 @@ services:
       REAPD_ISOLATION_MARKER: /run/reapd/isolation-ok
       REAPD_BUILDKIT_HOST: unix:///run/user/1000/buildkit/buildkitd.sock
       REAPD_BUILD_NETWORK: ${REAPD_BUILD_NETWORK:-default}
+      REAPD_ENABLE_AUTOBUILD: ${REAPD_ENABLE_AUTOBUILD:-false}
       REAPD_MAX_MEMORY_MB: ${REAPD_MAX_MEMORY_MB:-2048}
       REAPD_MAX_CPUS: ${REAPD_MAX_CPUS:-2}
       REAPD_MAX_PIDS: ${REAPD_MAX_PIDS:-512}

@@ -165,6 +165,10 @@ test('createPreviewContainer applies custom resource overrides with MemorySwap p
     created.Labels?.['traefik.http.services.pr-104.loadbalancer.server.port'],
     '8181',
   );
+  assert.ok(
+    created.Env?.includes('PORT=8181'),
+    `Expected container Env to contain PORT=8181, got ${JSON.stringify(created.Env)}`,
+  );
 
   await assert.rejects(
     () =>

@@ -17,6 +17,7 @@ import {
   type DeploymentStatus,
 } from '@reapd/types';
 import { parseBuildkitHost, parseBuildNetworkMode } from './builder/image-builder.js';
+import { parseEnableAutobuild } from './builder/nixpacks.js';
 import { abortAllActiveBuilds, buildJobHandler, type BuildJobPayload } from './jobs/build.js';
 import { startIsolationGate, type IsolationGateHandle } from './isolation-gate.js';
 import { redactSecrets } from './logs/log-sink.js';
@@ -33,6 +34,7 @@ import { startReconciler } from './reconciler/index.js';
 
 export * from './builder/git-clone.js';
 export * from './builder/image-builder.js';
+export * from './builder/nixpacks.js';
 export * from './builder/reapd-config.js';
 export * from './isolation-gate.js';
 export * from './jobs/build.js';
@@ -96,6 +98,7 @@ if (isMainModule) {
       parseReapdHostCeilings(process.env);
       parseBuildkitHost(process.env);
       parseBuildNetworkMode(process.env['REAPD_BUILD_NETWORK']);
+      parseEnableAutobuild(process.env['REAPD_ENABLE_AUTOBUILD']);
       const rawEncKey = process.env['REAPD_ENV_ENCRYPTION_KEY']?.trim();
       if (rawEncKey && !rawEncKey.includes('change-me')) {
         parseEnvEncryptionKey(rawEncKey);

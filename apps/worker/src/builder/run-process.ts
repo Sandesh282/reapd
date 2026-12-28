@@ -28,8 +28,14 @@ export interface RunProcessOptions {
   args: string[];
   /** Working directory */
   cwd: string;
-  /** Environment variables (merged over process.env) */
+  /** Environment variables (merged over process.env unless inheritEnv is false) */
   env?: Record<string, string>;
+  /**
+   * Whether to inherit `process.env` before applying `env` overrides (default: true).
+   * Set to `false` when invoking untrusted-input generators (e.g. Nixpacks) so host tokens,
+   * database credentials, and encryption keys are never exposed to the child process.
+   */
+  inheritEnv?: boolean;
   /** Cancellation signal */
   signal: AbortSignal;
   /**
@@ -67,7 +73,7 @@ export function runProcess(opts: RunProcessOptions): Promise<void> {
 
     const child = spawn(opts.cmd, opts.args, {
       cwd: opts.cwd,
-      env: { ...process.env, ...opts.env },
+      env: opts.inheritEnv === false ? { ...opts.env } : { ...process.env, ...opts.env },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 

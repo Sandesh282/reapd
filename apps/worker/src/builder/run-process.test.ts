@@ -53,3 +53,32 @@ void test('runProcess redacts stderr lines BEFORE slicing the 2048-char error ta
     },
   );
 });
+
+void test('runProcess with inheritEnv=false strips host process.env secrets while passing explicit env', async () => {
+  const prevSecret = process.env['REAPD_TEST_INHERIT_SECRET'];
+  process.env['REAPD_TEST_INHERIT_SECRET'] = 'super-secret-host-value';
+  const stdoutLines: string[] = [];
+  try {
+    await runProcess({
+      cmd: process.execPath,
+      args: [
+        '-e',
+        'console.log(JSON.stringify({ secret: process.env.REAPD_TEST_INHERIT_SECRET ?? null, explicit: process.env.EXPLICIT_ONLY ?? null }))',
+      ],
+      cwd: tmpdir(),
+      env: { EXPLICIT_ONLY: 'allowed' },
+      inheritEnv: false,
+      signal: new AbortController().signal,
+      onLog: (stream, line) => {
+        if (stream === 'stdout') stdoutLines.push(line);
+      },
+    });
+    assert.deepEqual(JSON.parse(stdoutLines.join('')), {
+      secret: null,
+      explicit: 'allowed',
+    });
+  } finally {
+    if (prevSecret === undefined) delete process.env['REAPD_TEST_INHERIT_SECRET'];
+    else process.env['REAPD_TEST_INHERIT_SECRET'] = prevSecret;
+  }
+});
