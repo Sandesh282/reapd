@@ -45,8 +45,12 @@ WORKER_PID=""
 
 cleanup() {
   echo "🧹 Cleaning up autobuild smoke resources..."
-  [[ -n "$API_PID" ]] && kill "$API_PID" >/dev/null 2>&1 || true
-  [[ -n "$WORKER_PID" ]] && kill "$WORKER_PID" >/dev/null 2>&1 || true
+  if [[ -n "$API_PID" ]]; then
+    kill "$API_PID" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$WORKER_PID" ]]; then
+    kill "$WORKER_PID" >/dev/null 2>&1 || true
+  fi
   docker rm -f -v "reapd-pr-$TEST_PR_NUMBER" >/dev/null 2>&1 || true
   for img in $(docker images --format '{{.Repository}}:{{.Tag}}' | grep "^reapd-pr-$TEST_PR_NUMBER:" || true); do
     docker rmi -f "$img" >/dev/null 2>&1 || true
