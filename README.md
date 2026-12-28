@@ -290,7 +290,8 @@ When `REAPD_ENABLE_AUTOBUILD=true` is set (default `false`; any value other than
 - **Strict precedence:**
   1. Explicit `dockerfile` in `reapd.json` (or CLI `--dockerfile`) — fails closed if missing; never falls back.
   2. `<context>/Dockerfile` — used when present; never invokes Nixpacks.
-  3. Nixpacks autobuild — invoked only when `REAPD_ENABLE_AUTOBUILD=true` and no Dockerfile exists.
+  3. Non-production `sample-app/Dockerfile` fallback — when `NODE_ENV !== 'production'` and no subpath is given, reapd uses `sample-app/Dockerfile` if present (pass `--subpath .` to bypass it).
+  4. Nixpacks autobuild — invoked only when `REAPD_ENABLE_AUTOBUILD=true` and no Dockerfile exists.
 - **Fork PRs never run Nixpacks:** Even with `REAPD_ENABLE_AUTOBUILD=true`, external fork deployments fail closed before invoking Nixpacks (`fork PRs need a Dockerfile`).
 - **Verified frameworks** (all 6 fixtures under `fixtures/autobuild/` verified to build on isolated rootless BuildKit and serve HTTP `200` on `/health` and `/` under hardened container limits; set `healthPath` in `reapd.json` for apps without `/health`):
   - **Express:** `package.json` with `scripts.start` binding `0.0.0.0:$PORT` (`engines.node: ">=20"` recommended).

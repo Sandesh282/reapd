@@ -180,7 +180,8 @@ echo "✅ Confirmed fail-closed default when REAPD_ENABLE_AUTOBUILD=false"
 
 # ── 4. Start API + Worker (with REAPD_ENABLE_AUTOBUILD=true) ──────────────────
 echo "🚀 Starting API (:$API_PORT) and Worker (REAPD_ENABLE_AUTOBUILD=true)..."
-PORT="$API_PORT" \
+REAPD_API_HOST=127.0.0.1 \
+  PORT="$API_PORT" \
   GITHUB_WEBHOOK_SECRET="$TEST_WEBHOOK_SECRET" \
   REAPD_BUILD_QUEUE="$BUILD_QUEUE" \
   node --import tsx apps/api/src/index.ts >"$API_LOG" 2>&1 &
