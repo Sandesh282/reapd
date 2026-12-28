@@ -555,6 +555,110 @@ test('transitionDeploymentStatus: stale generation, terminal early-exit, LIVE re
     });
     assert.deepEqual(syncNewSha3.supersededIds, [forkApprove2.newDeploymentId]);
     assert.deepEqual(syncNewSha3.expiredIds, []);
+
+    // Verify SUPERSEDED audit event recorded the TRUE prior status ('QUEUED'), not 'SUPERSEDED'
+    const fork2Detail = await getDeploymentByIdWithEvents(db, forkApprove2.newDeploymentId);
+    const fork2SupEvent = fork2Detail?.events.find((e) => e.toStatus === 'SUPERSEDED');
+    assert.equal(fork2SupEvent?.fromStatus, 'QUEUED');
+
+    // Also verify ingestPullRequestWebhook records TRUE prior status ('BUILDING') on supersede
+    const dIngestPrior1 = randomUUID();
+    const dIngestPrior2 = randomUUID();
+    deliveries.push(dIngestPrior1, dIngestPrior2);
+    const sameRepoPriorPr = FORK_PR + 1;
+    const ingPrior1 = await ingestPullRequestWebhook(db, {
+      deliveryId: dIngestPrior1,
+      eventType: 'pull_request',
+      action: 'opened',
+      prNumber: sameRepoPriorPr,
+      prTitle: 'Prior status test',
+      commitSha: SHA_1,
+      branchName: 'feat/prior',
+      authorLogin: 'Sandesh282',
+      repoId: repo3.id,
+      installationId: 77703,
+      ttlSeconds: 3600,
+    });
+    assert.ok(ingPrior1.newDeploymentId);
+    await transitionDeploymentStatus(db, { deploymentId: ingPrior1.newDeploymentId, toStatus: 'BUILDING' });
+    await ingestPullRequestWebhook(db, {
+      deliveryId: dIngestPrior2,
+      eventType: 'pull_request',
+      action: 'synchronize',
+      prNumber: sameRepoPriorPr,
+      prTitle: 'Prior status test',
+      commitSha: SHA_2,
+      branchName: 'feat/prior',
+      authorLogin: 'Sandesh282',
+      repoId: repo3.id,
+      installationId: 77703,
+      ttlSeconds: 3600,
+    });
+    const ingPrior1Detail = await getDeploymentByIdWithEvents(db, ingPrior1.newDeploymentId);
+    const ingPrior1SupEvent = ingPrior1Detail?.events.find((e) => e.toStatus === 'SUPERSEDED');
+    assert.equal(ingPrior1SupEvent?.fromStatus, 'BUILDING');
+
+    // 8f. Old SHA is LIVE, new SHA is approved & QUEUED, then late synchronize for the new SHA arrives:
+    //     old SHA must be EXPIRED, but latest_generation must NOT be bumped so the new SHA still reaches LIVE.
+    const FORK_PR_MIXED = FORK_PR + 2;
+    const dMixApprove1 = randomUUID();
+    const dMixApprove2 = randomUUID();
+    const dMixSync2 = randomUUID();
+    deliveries.push(dMixApprove1, dMixApprove2, dMixSync2);
+
+    const mix1 = await ingestPullRequestWebhook(db, {
+      deliveryId: dMixApprove1,
+      eventType: 'issue_comment',
+      action: 'approved',
+      prNumber: FORK_PR_MIXED,
+      prTitle: 'Fork mixed SHA test',
+      commitSha: SHA_1,
+      branchName: 'fork/mixed',
+      authorLogin: 'contributor',
+      repoId: repo3.id,
+      installationId: 77703,
+      ttlSeconds: 3600,
+      isFork: true,
+    });
+    assert.ok(mix1.newDeploymentId);
+    for (const st of ['BUILDING', 'STARTING', 'TESTING', 'LIVE'] as const) {
+      assert.equal((await transitionDeploymentStatus(db, { deploymentId: mix1.newDeploymentId, toStatus: st })).transitioned, true);
+    }
+
+    const mix2 = await ingestPullRequestWebhook(db, {
+      deliveryId: dMixApprove2,
+      eventType: 'issue_comment',
+      action: 'approved',
+      prNumber: FORK_PR_MIXED,
+      prTitle: 'Fork mixed SHA test',
+      commitSha: SHA_2,
+      branchName: 'fork/mixed',
+      authorLogin: 'contributor',
+      repoId: repo3.id,
+      installationId: 77703,
+      ttlSeconds: 3600,
+      isFork: true,
+    });
+    assert.ok(mix2.newDeploymentId);
+
+    const mixSync = await supersedeForkPullRequestDeployments(db, {
+      deliveryId: dMixSync2,
+      repoId: repo3.id,
+      prNumber: FORK_PR_MIXED,
+      commitSha: SHA_2,
+      branchName: 'fork/mixed',
+    });
+    assert.deepEqual(mixSync.supersededIds, []);
+    assert.deepEqual(mixSync.expiredIds, [mix1.newDeploymentId]);
+
+    // Kept SHA_2 deployment must NOT have been fenced by a generation bump -> reaches LIVE
+    for (const st of ['BUILDING', 'STARTING', 'TESTING', 'LIVE'] as const) {
+      assert.equal(
+        (await transitionDeploymentStatus(db, { deploymentId: mix2.newDeploymentId, toStatus: st })).transitioned,
+        true,
+        `Expected kept SHA_2 deployment to transition to ${st} without being fenced`,
+      );
+    }
   } finally {
     for (const deliv of deliveries) {
       await db.execute(sql`DELETE FROM webhook_deliveries WHERE delivery_id = ${deliv}`).catch(() => {});

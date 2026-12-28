@@ -77,15 +77,25 @@ export async function ingestPullRequestWebhook(
       ? `Pull request closed (generation ${pr.latest_generation})`
       : `Superseded by generation ${pr.latest_generation}`;
 
-    const superseded = await tx.execute<{ id: string; status: string }>(sql`
-      UPDATE deployments
-      SET
-        status         = 'SUPERSEDED',
-        failure_reason = ${supersedeFailureReason},
-        updated_at     = NOW()
-      WHERE pull_request_id = ${pr.id}
-        AND status IN ('QUEUED', 'BUILDING', 'STARTING', 'TESTING')
-      RETURNING id, status
+    const superseded = await tx.execute<{ id: string; prior_status: string }>(sql`
+      WITH prior AS (
+        SELECT id, status
+        FROM deployments
+        WHERE pull_request_id = ${pr.id}
+          AND status IN ('QUEUED', 'BUILDING', 'STARTING', 'TESTING')
+        FOR UPDATE
+      ),
+      updated AS (
+        UPDATE deployments d
+        SET
+          status         = 'SUPERSEDED',
+          failure_reason = ${supersedeFailureReason},
+          updated_at     = NOW()
+        FROM prior p
+        WHERE d.id = p.id
+        RETURNING d.id, p.status AS prior_status
+      )
+      SELECT id, prior_status FROM updated
     `);
 
     for (const old of superseded) {
@@ -93,7 +103,7 @@ export async function ingestPullRequestWebhook(
         INSERT INTO deployment_events (deployment_id, from_status, to_status, reason)
         VALUES (
           ${old.id},
-          ${old.status}::deployment_status,
+          ${old.prior_status}::deployment_status,
           'SUPERSEDED',
           ${supersedeEventReason}
         )
@@ -222,20 +232,44 @@ export async function supersedeForkPullRequestDeployments(
     }
 
     const targetSha = input.commitSha.trim().toLowerCase();
-    const nextGen = pr.latest_generation + 1;
-    const supersedeReason = `Fork PR #${input.prNumber} pushed new commit ${targetSha.slice(0, 7)} (approval revoked, gen ${nextGen})`;
+
+    // Check if an active deployment for the event's head SHA is being kept (e.g. a maintainer
+    // already approved the new SHA before this late `synchronize` webhook arrived). If so, we
+    // must NOT bump `latest_generation`, otherwise that kept deployment would be falsely fenced.
+    const keptMatching = await tx.execute<{ id: string }>(sql`
+      SELECT id
+      FROM deployments
+      WHERE pull_request_id = ${pr.id}
+        AND status IN ('QUEUED', 'BUILDING', 'STARTING', 'TESTING', 'LIVE')
+        AND LOWER(TRIM(commit_sha)) = ${targetSha}
+      LIMIT 1
+    `);
+
+    const bumpGeneration = keptMatching.length === 0;
+    const effectiveGen = bumpGeneration ? pr.latest_generation + 1 : pr.latest_generation;
+    const supersedeReason = `Fork PR #${input.prNumber} pushed new commit ${targetSha.slice(0, 7)} (approval revoked, gen ${effectiveGen})`;
     const expireReason = `Fork PR #${input.prNumber} pushed new commit ${targetSha.slice(0, 7)} (approval revoked)`;
 
-    const superseded = await tx.execute<{ id: string; status: string }>(sql`
-      UPDATE deployments
-      SET
-        status         = 'SUPERSEDED',
-        failure_reason = ${supersedeReason},
-        updated_at     = NOW()
-      WHERE pull_request_id = ${pr.id}
-        AND status IN ('QUEUED', 'BUILDING', 'STARTING', 'TESTING')
-        AND LOWER(TRIM(commit_sha)) <> ${targetSha}
-      RETURNING id, status
+    const superseded = await tx.execute<{ id: string; prior_status: string }>(sql`
+      WITH prior AS (
+        SELECT id, status
+        FROM deployments
+        WHERE pull_request_id = ${pr.id}
+          AND status IN ('QUEUED', 'BUILDING', 'STARTING', 'TESTING')
+          AND LOWER(TRIM(commit_sha)) <> ${targetSha}
+        FOR UPDATE
+      ),
+      updated AS (
+        UPDATE deployments d
+        SET
+          status         = 'SUPERSEDED',
+          failure_reason = ${supersedeReason},
+          updated_at     = NOW()
+        FROM prior p
+        WHERE d.id = p.id
+        RETURNING d.id, p.status AS prior_status
+      )
+      SELECT id, prior_status FROM updated
     `);
 
     const expired = await tx.execute<{ id: string }>(sql`
@@ -250,19 +284,27 @@ export async function supersedeForkPullRequestDeployments(
     `);
 
     if (superseded.length > 0 || expired.length > 0) {
-      await tx.execute(sql`
-        UPDATE pull_requests
-        SET latest_generation = ${nextGen},
-            branch_name       = ${input.branchName}
-        WHERE id = ${pr.id}
-      `);
+      if (bumpGeneration) {
+        await tx.execute(sql`
+          UPDATE pull_requests
+          SET latest_generation = ${effectiveGen},
+              branch_name       = ${input.branchName}
+          WHERE id = ${pr.id}
+        `);
+      } else {
+        await tx.execute(sql`
+          UPDATE pull_requests
+          SET branch_name = ${input.branchName}
+          WHERE id = ${pr.id}
+        `);
+      }
 
       for (const old of superseded) {
         await tx.execute(sql`
           INSERT INTO deployment_events (deployment_id, from_status, to_status, reason)
           VALUES (
             ${old.id},
-            ${old.status}::deployment_status,
+            ${old.prior_status}::deployment_status,
             'SUPERSEDED',
             ${supersedeReason}
           )

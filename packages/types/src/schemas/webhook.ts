@@ -73,7 +73,7 @@ export const IssueCommentWebhookPayloadSchema = z.object({
   sender: GitHubUserSchema,
 });
 
-const FORK_PREVIEW_COMMAND_REGEX = /^\/reapd\s+preview\s+([0-9a-f]{40})$/i;
+const FORK_PREVIEW_COMMAND_REGEX = /^\/reapd[ \t]+preview[ \t]+([0-9a-f]{40})$/i;
 
 /**
  * Parses a strict fork preview approval comment: `/reapd preview <40-char hex sha>`.
